@@ -30,6 +30,28 @@ typedef struct {
     int next_pos;           /* rope position of the first token after the prompt */
 } mh_vl_prompt;
 
+#define MH_VL_MAX_MEDIA 16
+
+typedef enum { MH_MEDIA_IMAGE = 0, MH_MEDIA_AUDIO = 1, MH_MEDIA_VIDEO = 2 } mh_media_kind;
+
+typedef struct {
+    mh_media_kind kind;
+    char path[1024];
+    double start, end;   /* seconds for audio segments; 0 = whole asset */
+} mh_media_ref;
+
+typedef struct {
+    mh_media_ref refs[MH_VL_MAX_MEDIA];
+    int n;
+} mh_media_list;
+
+/* Marker forms: <image>, <image:N>, <audio>, <audio:N>, <audio:N:S-E>,
+ * <video>, <video:N>, <video:N:S-E>. N is the 1-based asset number of that
+ * kind; S and E are seconds. */
+int  mh_vl_prompt_build_assets(mh_mmproj *p, mh_tokenizer *tok, const char *text,
+                               const mh_media_list *media, int max_pixels,
+                               int max_video_frames, int add_bos,
+                               mh_vl_prompt *q, char *err, size_t errcap);
 int  mh_vl_prompt_build(mh_mmproj *p, mh_tokenizer *tok, const char *text,
                         const char *image_path, const char *audio_path,
                         const char *video_path, int max_pixels, int add_bos,

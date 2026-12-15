@@ -17,7 +17,13 @@ typedef struct {
 /* Load a PCM or float WAV file (8/16/24/32-bit PCM, 32/64-bit float, any
  * channel count and sample rate). Returns 0 on success. */
 int  mh_wav_load(const char *path, mh_pcm *out, char *err, size_t errcap);
+/* Decode interleaved 16-bit little-endian PCM to mono 16 kHz. */
+int  mh_pcm_from_pcm16le(const unsigned char *data, size_t len, int rate, int channels,
+                         mh_pcm *out, char *err, size_t errcap);
 void mh_pcm_free(mh_pcm *a);
+/* Write mono 16-bit PCM samples in -1..1 as a WAV file. */
+int  mh_wav_write_mono16(const char *path, const float *samples, int n, int rate,
+                         char *err, size_t errcap);
 
 typedef struct {
     int    n_mel;

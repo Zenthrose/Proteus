@@ -26,6 +26,7 @@
 #include "app/agent.h"
 #include "app/guisettings.h"
 #include "app/session.h"
+#include "audio/audio.h"
 #include "core/core.h"
 
 /* --- palette --------------------------------------------------------------- */
@@ -60,6 +61,7 @@ typedef struct {
     int streaming;
     int has_stats;
     mh_stats st;
+    mh_media_list media;    /* assets attached to this user turn */
 } chatmsg;
 
 typedef struct {
@@ -127,6 +129,7 @@ static char mmproj_path[4096];
 static char image_path[4096];
 static char audio_path[4096];
 static char video_path[4096];
+static int video_frames_setting = 64;
 
 typedef struct {
     char *p;
@@ -826,6 +829,9 @@ static void settings_save(void)
     snprintf(s.project, sizeof s.project, "%.4095s", proj_dir);
     snprintf(s.mmproj, sizeof s.mmproj, "%.4095s", mmproj_path);
     snprintf(s.image, sizeof s.image, "%.4095s", image_path);
+    snprintf(s.audio, sizeof s.audio, "%.4095s", audio_path);
+    snprintf(s.video, sizeof s.video, "%.4095s", video_path);
+    s.video_frames = video_frames_setting;
     s.n_vaults = memory.n;
     for (int i = 0; i < memory.n; i++) {
         snprintf(s.vault_name[i], MH_MEMORY_NAME, "%s", memory.name[i]);
@@ -855,6 +861,9 @@ static void settings_load(void)
     snprintf(want_project, sizeof want_project, "%.4095s", s.project);
     snprintf(mmproj_path, sizeof mmproj_path, "%.4095s", s.mmproj);
     snprintf(image_path, sizeof image_path, "%.4095s", s.image);
+    snprintf(audio_path, sizeof audio_path, "%.4095s", s.audio);
+    snprintf(video_path, sizeof video_path, "%.4095s", s.video);
+    video_frames_setting = s.video_frames;
     memory_init(&memory);
     for (int i = 0; i < s.n_vaults; i++) {
         /* a line the list cannot take is skipped, and the reason is named */
@@ -915,18 +924,18 @@ static void ev_push(event e)
 
 /* --- chat ------------------------------------------------------------------ */
 
-static void chat_add(int role, const char *text)
+static chatmsg *chat_add(int role, const char *text)
 {
     if (n_chats >= 64) {
         free(chats[0].text);
         memmove(chats, chats + 1, sizeof(chatmsg) * 63);
         n_chats = 63;
     }
-    chats[n_chats].role = role;
-    chats[n_chats].text = xstrdup(text ? text : "");
-    chats[n_chats].streaming = 0;
-    chats[n_chats].has_stats = 0;
-    n_chats++;
+    chatmsg *m = &chats[n_chats++];
+    memset(m, 0, sizeof *m);
+    m->role = role;
+    m->text = xstrdup(text ? text : "");
+    return m;
 }
 
 static void chat_append(const char *t)
@@ -976,6 +985,7 @@ typedef struct {
     char *sys;          /* the system prompt, owned by the job */
     mh_msg *m;          /* every turn, contents owned by the job */
     int n;
+    mh_media_list media; /* all assets referenced by the history */
     int first;          /* turns before this index are summarized, not sent */
     char *prompt;       /* rendered by the worker, once it knows the summary */
     int max_tokens;
@@ -1018,8 +1028,10 @@ static char *summarize_turns(const chat_job *j, int upto)
     char err[256] = { 0 };
     mh_stats st;
     mh_gen_cb quiet = { on_quiet, NULL, NULL };
-    int rc = session_ask(S, req, 200, j->temp, j->top_p, 0, &quiet, &st, sum, 2048,
-                         err, sizeof err);
+    mh_media_list no_media;
+    memset(&no_media, 0, sizeof no_media);
+    int rc = session_ask_media(S, req, &no_media, 200, j->temp, j->top_p, 0, &quiet,
+                               &st, sum, 2048, err, sizeof err);
     free(req);
     if (rc != 0 || sum[0] == 0) { free(sum); return NULL; }
     size_t k = strlen(sum);
@@ -1073,7 +1085,8 @@ static void *chat_thread(void *arg)
     j->prompt = xalloc(pcap);
     session_render(S, j->sys, m, n, j->prompt, pcap);
 
-    int rc = session_ask(S, j->prompt, j->max_tokens, j->temp, j->top_p, j->greedy,
+    int rc = session_ask_media(S, j->prompt, j->media.n ? &j->media : NULL,
+                         j->max_tokens, j->temp, j->top_p, j->greedy,
                          &cb, &st, reply, cap, err, sizeof err);
     event e = { 0 };
     e.st = st;
@@ -1259,9 +1272,7 @@ static void *load_thread(void *arg)
             if (session_set_mmproj(s, mmproj_path, e2, sizeof e2) != 0)
                 e.s2 = xstrdup(e2[0] ? e2 : "the vision projector did not open");
         }
-        if (image_path[0]) session_set_image(s, image_path);
-        if (audio_path[0]) session_set_audio(s, audio_path);
-        if (video_path[0]) session_set_video(s, video_path);
+        if (video_frames_setting > 0) session_set_video_frames(s, video_frames_setting);
     } else {
         e.s1 = xstrdup(err[0] ? err : "cannot load that model");
         e.ok = 0;
@@ -1299,6 +1310,29 @@ static int prompt_tokens_for(mh_session *s, const char *sys, const chatmsg *c, i
     return np;
 }
 
+static void attach_status(const char *kind, const char *path)
+{
+    struct stat st;
+    double secs = 0.0;
+    long long kb = 0;
+    if (stat(path, &st) == 0) kb = (long long)(st.st_size / 1024);
+    if (strcmp(kind, "audio") == 0) {
+        mh_pcm pcm;
+        memset(&pcm, 0, sizeof pcm);
+        char e[128];
+        if (mh_wav_load(path, &pcm, e, sizeof e) == 0) {
+            secs = pcm.seconds;
+            mh_pcm_free(&pcm);
+        }
+    }
+    if (secs > 0)
+        snprintf(status_line, sizeof status_line, "%s %.70s (%lld KiB, %.1fs)",
+                 kind, base_name((char *)path), kb, secs);
+    else
+        snprintf(status_line, sizeof status_line, "%s %.70s (%lld KiB)",
+                 kind, base_name((char *)path), kb);
+}
+
 static void do_send(void)
 {
     if (busy || loading) return;
@@ -1316,17 +1350,15 @@ static void do_send(void)
         if (strcmp(name, "image") == 0) {
             if (!arg[0]) { set_toast("usage: /image <file>"); return; }
             if (!session_has_vision(S)) { set_toast("this model has no vision half (mmproj)"); return; }
-            session_set_image(S, arg);
             snprintf(image_path, sizeof image_path, "%s", arg);
             settings_save();
             edit_set(&composer, "");
             set_toast("image attached");
-            snprintf(status_line, sizeof status_line, "image %.90s", base_name(image_path));
+            attach_status("image", image_path);
             U.dirty = 1;
             return;
         }
         if (strcmp(name, "noimage") == 0) {
-            session_set_image(S, NULL);
             image_path[0] = 0;
             settings_save();
             edit_set(&composer, "");
@@ -1338,7 +1370,6 @@ static void do_send(void)
         if (strcmp(name, "audio") == 0) {
             if (!arg[0]) { set_toast("usage: /audio <file.wav>"); return; }
             if (!session_has_audio(S)) { set_toast("this model has no audio half (mmproj)"); return; }
-            session_set_audio(S, arg);
             snprintf(audio_path, sizeof audio_path, "%s", arg);
             edit_set(&composer, "");
             set_toast("audio attached");
@@ -1347,29 +1378,29 @@ static void do_send(void)
             return;
         }
         if (strcmp(name, "noaudio") == 0) {
-            session_set_audio(S, NULL);
             audio_path[0] = 0;
             edit_set(&composer, "");
+            settings_save();
             set_toast("audio off");
             snprintf(status_line, sizeof status_line, "ready");
             U.dirty = 1;
             return;
         }
         if (strcmp(name, "video") == 0) {
-            if (!arg[0]) { set_toast("usage: /video <folder|file.y4m|image>"); return; }
+            if (!arg[0]) { set_toast("usage: /video <folder|file.y4m|file.avi|image>"); return; }
             if (!session_has_vision(S)) { set_toast("this model has no vision half (mmproj)"); return; }
-            session_set_video(S, arg);
             snprintf(video_path, sizeof video_path, "%s", arg);
+            settings_save();
             edit_set(&composer, "");
             set_toast("video attached");
-            snprintf(status_line, sizeof status_line, "video %.90s", base_name(video_path));
+            attach_status("video", video_path);
             U.dirty = 1;
             return;
         }
         if (strcmp(name, "novideo") == 0) {
-            session_set_video(S, NULL);
             video_path[0] = 0;
             edit_set(&composer, "");
+            settings_save();
             set_toast("video off");
             snprintf(status_line, sizeof status_line, "ready");
             U.dirty = 1;
@@ -1398,7 +1429,7 @@ static void do_send(void)
     char *text = NULL;
     {
         const char *m[3] = { "<image>", "<audio>", "<video>" };
-        const char *have[3] = { session_image(S), session_audio(S), session_video(S) };
+        const char *have[3] = { image_path, audio_path, video_path };
         size_t extra = 0;
         int need[3] = { 0, 0, 0 };
         for (int i = 0; i < 3; i++) {
@@ -1415,7 +1446,25 @@ static void do_send(void)
             strcat(text, composer.p);
         }
     }
-    chat_add(ROLE_USER, text ? text : composer.p);   /* the reply bubble lands with the first token */
+    chatmsg *um = chat_add(ROLE_USER, text ? text : composer.p);
+    if (image_path[0]) {
+        um->media.refs[um->media.n].kind = MH_MEDIA_IMAGE;
+        snprintf(um->media.refs[um->media.n].path,
+                 sizeof um->media.refs[um->media.n].path, "%.1023s", image_path);
+        um->media.n++;
+    }
+    if (audio_path[0]) {
+        um->media.refs[um->media.n].kind = MH_MEDIA_AUDIO;
+        snprintf(um->media.refs[um->media.n].path,
+                 sizeof um->media.refs[um->media.n].path, "%.1023s", audio_path);
+        um->media.n++;
+    }
+    if (video_path[0]) {
+        um->media.refs[um->media.n].kind = MH_MEDIA_VIDEO;
+        snprintf(um->media.refs[um->media.n].path,
+                 sizeof um->media.refs[um->media.n].path, "%.1023s", video_path);
+        um->media.n++;
+    }
     free(text);
     edit_set(&composer, "");
     scroll_y = 0;
@@ -1456,6 +1505,56 @@ static void do_send(void)
         j->m[j->n].role = chats[i].role == ROLE_USER ? "user" : "assistant";
         j->m[j->n].content = xstrdup(chats[i].text ? chats[i].text : "");
         j->n++;
+    }
+    /* Rewrite bare markers per turn to numbered assets in the combined list,
+     * so an old turn keeps its own image/audio/video. */
+    {
+        mh_media_list *all = &j->media;
+        memset(all, 0, sizeof *all);
+        for (int i = 0; i < j->n && i < n_chats; i++) {
+            if (chats[i].role != ROLE_USER) continue;
+            int old_n = all->n;
+            for (int r = 0; r < chats[i].media.n && all->n < MH_VL_MAX_MEDIA; r++)
+                all->refs[all->n++] = chats[i].media.refs[r];
+            /* 1-based number of this turn's asset of each kind */
+            int idx[3] = { 0, 0, 0 };
+            for (int k = 0; k < 3; k++) {
+                int have = 0;
+                for (int r = old_n; r < all->n; r++)
+                    if ((int)all->refs[r].kind == k) have = 1;
+                if (have) {
+                    int cnt = 0;
+                    for (int r = 0; r < all->n; r++)
+                        if ((int)all->refs[r].kind == k) cnt++;
+                    idx[k] = cnt;
+                }
+            }
+            const char *t = j->m[i].content;
+            static const char *bm[3] = { "<image>", "<audio>", "<video>" };
+            size_t need = strlen(t) + 64;
+            char *out = xalloc(need);
+            size_t o = 0;
+            for (const char *p = t; *p;) {
+                int hit = -1;
+                if (strncmp(p, bm[0], 7) == 0) hit = 0;
+                else if (strncmp(p, bm[1], 7) == 0) hit = 1;
+                else if (strncmp(p, bm[2], 7) == 0) hit = 2;
+                if (hit >= 0 && idx[hit] > 0) {
+                    char rep[40];
+                    int n = snprintf(rep, sizeof rep, "<%s:%d>",
+                                     hit == 0 ? "image" : hit == 1 ? "audio" : "video",
+                                     idx[hit]);
+                    if (o + (size_t)n + 1 < need) { memcpy(out + o, rep, (size_t)n); o += (size_t)n; }
+                    p += 7;
+                } else {
+                    if (o + 2 < need) out[o++] = *p;
+                    p++;
+                }
+            }
+            out[o] = 0;
+            free((void *)j->m[i].content);
+            j->m[i].content = out;
+        }
     }
     j->max_tokens = maxtok_setting;
     j->temp = temp_setting;

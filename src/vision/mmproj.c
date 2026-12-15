@@ -52,6 +52,17 @@ static int find(mh_mmproj *p, const char *name)
     return t ? (int)(t - p->g.tensors) : -1;
 }
 
+int mmproj_find_tensor(mh_mmproj *p, const char *name)
+{
+    return (p && p->open) ? find(p, name) : -1;
+}
+
+int mmproj_has_lfm3_gen(mh_mmproj *p)
+{
+    return p && p->open && find(p, "a.gen.code.proj_in.weight") >= 0 &&
+           find(p, "a.gen.wav.tfm.out_proj.weight") >= 0;
+}
+
 /* a tensor that the tower cannot run without */
 static int need(mh_mmproj *p, const char *name, char *err, size_t errcap)
 {

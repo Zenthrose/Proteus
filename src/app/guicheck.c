@@ -82,6 +82,9 @@ int run_guicheck(void)
     snprintf(a.project, sizeof a.project, "/tmp/a folder with spaces");
     snprintf(a.mmproj, sizeof a.mmproj, "/tmp/mmproj.gguf");
     snprintf(a.image, sizeof a.image, "/tmp/x.png");
+    snprintf(a.audio, sizeof a.audio, "/tmp/a.wav");
+    snprintf(a.video, sizeof a.video, "/tmp/v.y4m");
+    a.video_frames = 32;
     a.n_vaults = 2;
     snprintf(a.vault_name[0], MH_MEMORY_NAME, "notes");
     snprintf(a.vault_path[0], MH_MEMORY_PATH, "/home/me/Vaults/notes");
@@ -89,7 +92,7 @@ int run_guicheck(void)
     snprintf(a.vault_path[1], MH_MEMORY_PATH, "/tmp/vault dir with spaces");
 
     ck("save writes the file", gui_settings_save(path, &a) == 0);
-    ck_int("the prompt stays on one line (16 lines in the file)", count_lines(path), 16);
+    ck_int("the prompt stays on one line (19 lines in the file)", count_lines(path), 19);
 
     gui_settings_defaults(&b);
     ck("load reads the file", gui_settings_load(path, &b) == 0);
@@ -106,6 +109,9 @@ int run_guicheck(void)
     ck_text("project with spaces", b.project, a.project);
     ck_text("mmproj", b.mmproj, a.mmproj);
     ck_text("image", b.image, a.image);
+    ck_text("audio", b.audio, a.audio);
+    ck_text("video", b.video, a.video);
+    ck_int("video frames", b.video_frames, 32);
     ck_int("approval", b.approve, 0);
     ck_int("two memory vaults", b.n_vaults, 2);
     ck_text("vault name", b.vault_name[0], "notes");

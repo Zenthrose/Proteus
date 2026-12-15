@@ -1415,6 +1415,16 @@ int mh_image_load(const char *path, mh_image *img, char *err, size_t errcap)
     return rc;
 }
 
+int mh_image_load_jpeg_mem(const unsigned char *data, size_t len, mh_image *img,
+                           char *err, size_t errcap)
+{
+    if (!data || !img) return ifail(err, errcap, "no JPEG data");
+    memset(img, 0, sizeof *img);
+    int rc = jpeg_decode("jpeg", data, len, img, err, errcap);
+    if (rc != 0) mh_image_free(img);
+    return rc;
+}
+
 int mh_image_resize(const mh_image *src, int w, int h, mh_image *dst,
                     char *err, size_t errcap)
 {

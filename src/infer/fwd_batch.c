@@ -24,8 +24,9 @@ void fwd_slice_make(mh_ctx *c, int n, fwd_slice *s)
     }
 }
 
-int fwd_forward_vl(mh_ctx *c, const int *tokens, int n, int pos,
-                   const mh_fwd_vl *vl, float **logits_out)
+static int fwd_forward_vl_core(mh_ctx *c, const int *tokens, int n, int pos,
+                               const mh_fwd_vl *vl, float **logits_out,
+                               float *hidden_out, int want_logits)
 {
     if (n <= 0 || n > c->bat || pos < 0 || pos + n > c->n_ctx) return -1;
     if (fwd_kv_need(c, pos + n - 1) != 0) return -1;
@@ -76,7 +77,33 @@ int fwd_forward_vl(mh_ctx *c, const int *tokens, int n, int pos,
         }
     }
     c->pos3 = NULL;
-    return fwd_output_run(c, &s, logits_out);
+    if (want_logits) {
+        const int rc = fwd_output_run(c, &s, logits_out);
+        if (rc == 0 && hidden_out)
+            memcpy(hidden_out, s.hn[n - 1], sizeof(float) * (size_t)c->n_embd);
+        return rc;
+    }
+    if (hidden_out) {
+        c->be->rmsnorm(s.hn[n - 1], s.xb[n - 1], c->norm_out, c->n_embd, c->eps);
+        memcpy(hidden_out, s.hn[n - 1], sizeof(float) * (size_t)c->n_embd);
+    }
+    ws_warm_flush(c->ws);
+    if (logits_out) *logits_out = NULL;
+    return 0;
+}
+
+int fwd_forward_vl(mh_ctx *c, const int *tokens, int n, int pos,
+                   const mh_fwd_vl *vl, float **logits_out)
+{
+    return fwd_forward_vl_core(c, tokens, n, pos, vl, logits_out, NULL, 1);
+}
+
+int fwd_forward_vl_hidden(mh_ctx *c, const int *tokens, int n, int pos,
+                          const mh_fwd_vl *vl, float **logits_out,
+                          float *hidden_out, int want_logits)
+{
+    return fwd_forward_vl_core(c, tokens, n, pos, vl, logits_out, hidden_out,
+                               want_logits);
 }
 
 int fwd_forward_batch(mh_ctx *c, const int *tokens, int n, int pos, float **logits_out)

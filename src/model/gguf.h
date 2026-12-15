@@ -51,6 +51,10 @@ typedef struct {
     uint32_t audio_proj_dim, audio_embd, audio_ff, audio_layer, audio_head;
     uint32_t audio_head_kv, audio_n_mel, audio_window;
     float    audio_eps;
+    /* lfm3a_gen speech decoder: projector type and sampling defaults */
+    char     gen_audio_type[32];
+    float    gen_temp, gen_penalty_repeat;
+    int      gen_top_k, gen_penalty_last_n;
     uint32_t vision_image_size, vision_patch, vision_merge, vision_proj_dim;
     uint32_t vision_scale;               /* gemma4v: the pool window */
     float    vision_mean[3], vision_std[3], vision_eps;

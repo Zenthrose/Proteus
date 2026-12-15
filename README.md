@@ -193,25 +193,55 @@ the asset belongs:
     ./proteus -m Models/LFM3-Omni-2B-Q8_0.gguf \
         --mmproj Models/mmproj-LFM3-Omni-2B-F16.gguf \
         --audio talk.wav -p "Transcribe this audio." -n 128
+    ./proteus -m Models/LFM3-Omni-2B-F16.gguf \
+        --mmproj Models/mmproj-LFM3-Omni-2B-F16.gguf \
+        --speech out.wav -p "Hello world."
 
-One asset of each kind can be attached in a turn. A marker without an asset is
-an error, and an attached asset without its marker gets the marker first. Every
-marker in the prompt uses the same asset, so a chat history keeps it after the
-turn. `--max-pixels` caps the size sent to the vision tower (default 589824,
-near 768x768) for each image or video frame; a larger image takes longer.
+Up to 16 assets can be attached. Give several paths with commas:
+`--image a.png,b.png`, `--audio a.wav@0-3,b.wav@2.5-6.5` or
+`--video clip.y4m@0.5-2.5` (an `@S-E` suffix selects an audio or video segment
+in seconds). Markers are `<image>`, `<audio>`, `<video>`, or numbered
+`<image:N>`, `<audio:N>`, `<video:N>` (1-based within that kind);
+`<audio:N:S-E>` and `<video:N:S-E>` select a segment inline. A video segment
+keeps the tower slices whose time span overlaps `[S,E)` and is an error when it
+selects no slice. A marker without an asset is an error, and an attached asset
+of a kind with no marker gets markers for all assets of that kind first.
+Repeated markers reuse the same encoded rows. A chat history keeps each turn's
+assets: the window and CLI bind old markers to the asset list that was current
+when the turn was sent. `--max-pixels` caps the size sent to the vision tower
+(default 589824, near 768x768) for each image or video frame; a larger image
+takes longer.
 
-Audio is a WAV file: PCM 8/16/24/32-bit or float 32/64-bit, any channel count
-and sample rate. It is mixed to mono and resampled to 16 kHz in this tree. The
-two audio towers have their own mel frontends: `gemma4a` (128 bins, HTK mel,
-natural log, 30 s chunks) and `lfm3a` (128 bins, Slaney mel, log10, floored).
-The LFM3-Omni file also holds a speech decoder; it is not run.
+Audio is a WAV file: PCM 8/16/24/32-bit, float 32/64-bit, mu-law, A-law,
+`WAVE_FORMAT_EXTENSIBLE` with a PCM/float subformat, any channel count and
+sample rate. Raw 16-bit mono 16 kHz `.pcm`/`.raw` files work, and `-` reads WAV
+from stdin. It is mixed to mono and resampled to 16 kHz in this tree. The two
+audio towers have their own mel frontends: `gemma4a` (128 bins, HTK mel, natural
+log, 30 s chunks) and `lfm3a` (128 bins, Slaney mel, log10, floored). Input is
+capped at 600 s, and malformed or truncated chunks are refused with a message.
+An LFM3-Omni projector with `lfm3a_gen` can also speak: `--speech out.wav -p
+text` runs the text model to make hidden rows, the depthformer samples 12 audio
+codes per frame with MaskGIT, the LiquidCodec decoder turns them into six polar
+spectra, and a host ISTFT (1280-point FFT, hop 320) emits 24 kHz PCM. The WAV is
+16-bit mono. `--voice female|male`, `--lang <code>` (default `en` = American
+English) and `--speech-frames <n>` (default 512) set the prompt voice and
+language and the frame limit. This path needs a projector with `lfm3a_gen`; a
+projector without it is refused with a message.
 
-Video is a folder of images (sorted by name), an 8-bit 4:2:0 `.y4m` file, or one
-image as a one-frame video. Frames are resized to one common target size from
-the first frame. `qwen3vl_merger` and `lfm3vl` pair frames in twos and put the
-two temporal patches on two frames; an odd last frame is paired with itself.
-`gemma4v` and `kimivl` encode each frame on its own. `gemma4v` uses its image
-blocks for video, so the model sees image tokens, not video tokens.
+Video is a folder of images (natural name order), an 8-bit 4:2:0 `.y4m` file,
+an AVI file with MJPEG frames, or one image as a one-frame video. Frames are
+decoded one at a time and scaled while decoding to `--max-pixels`; at most 64
+evenly spaced frames are kept by default (`--video-frames N`). FPS and frame
+times are kept by the loader. An AVI with an audio track can also be passed to
+`--audio` (PCM16 audio frame gathering is supported). `qwen3vl_merger` and
+`lfm3vl` pair frames in twos and put the two temporal patches on two frames; an
+odd last frame is paired with itself. `gemma4v` and `kimivl` encode each frame
+on its own. `gemma4v` uses its image blocks for video, so the model sees image
+tokens, not video tokens.
+
+Encoded image, audio and video rows are cached in memory by path, size, mtime,
+pixel budget and frame limit, so a repeated asset in a prompt or the next turn
+does not run the tower again.
 
 A projector must match its text model. The vision towers are
 `qwen3vl_merger`, `gemma4v`, `kimivl` and `lfm3vl`; the audio towers are
@@ -219,9 +249,12 @@ A projector must match its text model. The vision towers are
 
 In the window, type `/mmproj <file>` and `/image <file>`, `/audio <file>` or
 `/video <path>`, then a message. A message without markers gets the attached
-assets first. `/noimage`, `/noaudio` and `/novideo` clear them. The projector and
-image paths are written to `gui.conf`; audio and video stay attached for the
-window session.
+assets first. `/noimage`, `/noaudio` and `/novideo` clear them. The projector,
+image, audio and video paths and the video frame limit are written to
+`gui.conf`. The status line shows the attachment name, file size and audio
+length. Stop cancels a run between tower slices, so a slow multi-frame video
+does not have to finish. Earlier turns keep their own media when a later turn
+switches to another file.
 
 What runs: four vision towers and two audio towers.
 
@@ -262,6 +295,10 @@ What runs: four vision towers and two audio towers.
   blocks, the final layer norm and the mlp into text width. The marker tokens
   are `<|vision_start|>`, `<|audio|>` and `<|vision_end|>`, and the rows take
   plain 1D positions.
+- `lfm3a_gen` (speech output): the 3-layer depthformer over 12 codebooks with
+  MaskGIT 4/4/4 sampling, the 12-code FSQ table, the LiquidCodec decoder
+  (layers of short causal conv and sliding-window attention of 30 tokens), and
+  the streaming host ISTFT.
 
 
 
@@ -462,10 +499,18 @@ greedy, on 4 threads, and compares the reply with `bench/golden/<model>.txt`.
 Media entries cover the towers and prompt paths: `bench/golden/vision.png`
 through LFM3-Omni and its projector for images; `bench/golden/audio.wav`
 through gemma-4-E2B and LFM3-Omni for both audio towers; and the three-frame
-folder `bench/golden/video/` through LFM3-Omni and Qwen3VL for video. All 13
-entries must match the baseline. A change to a tower, a marker or the prompt
-path fails here even when every internal check still agrees. The baselines belong to one machine and backend;
+folder `bench/golden/video/` through LFM3-Omni and Qwen3VL for video; and one
+fixed phrase with `--speech` (fixed seed and temperature) compared byte for byte
+with `bench/golden/lfm3-omni-2b-speech.wav` for speech output. All 14 entries
+must match the baseline. A change to a tower, a marker, the prompt path or the
+speech path fails here even when every internal check still agrees. The baselines belong to one machine and backend;
 `--update` rewrites them after an intended change, and the diff is the record.
+
+`tools/speech_eval.sh <model.gguf> <mmproj.gguf>` synthesizes a small real-speech
+set with ffmpeg's flite voices (two voices, three rates, four sentences, plus a
+noisy copy), runs the model on each WAV and prints word error rate per file and
+overall. It needs ffmpeg with flite and python3, and does not touch
+`tools/llamacmp.sh`.
 
 `tools/llamacmp.sh [model.gguf]` sends the same prompt to proteus and to the
 installed `llama` app, both greedy and both through their chat template, and
@@ -562,8 +607,9 @@ measuring a change, and §8 before repeating an idea that was already dropped.
   message when its own cache would pass the ceiling. A forward that stops after
   such a message leaves a short reply and exit code 0.
 - Writes and commands are on by default and are not confirmed.
-- One asset of each kind per turn (one image, one audio file, one video). The
-  visual towers run on video frames, and `gemma4v` expands each frame into
-  image blocks because its file has no video marker tokens. LFM3-Omni speech
-  generation (`lfm3a_gen`) is not run. Any other projector type is refused with
-  a message that names it.
+- Up to 16 media assets per prompt; a long video is capped by `--video-frames`
+  (64 by default, 256 maximum in the window setting). The visual towers run on
+  video frames, and `gemma4v` expands each frame into image blocks because its
+  file has no video marker tokens. LFM3-Omni speech generation runs with
+  `--speech` when the projector carries `lfm3a_gen`; it is a separate path from
+  chat. Any other projector type is refused with a message that names it.

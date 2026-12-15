@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +12,7 @@
 
 #define AUDIO_MIN_RATE 4000
 #define AUDIO_MAX_RATE 192000
-#define AUDIO_MAX_SECONDS 3600
+#define AUDIO_MAX_SECONDS 600
 
 static uint16_t le16(const unsigned char *p)
 {
@@ -22,6 +23,68 @@ static uint32_t le32(const unsigned char *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
+}
+
+int mh_wav_write_mono16(const char *path, const float *samples, int n, int rate,
+                        char *err, size_t errcap)
+{
+    if (!path || !*path || !samples || n < 0 || rate <= 0) {
+        snprintf(err, errcap, "invalid WAV output arguments");
+        return -1;
+    }
+    if (n > 0x3ffffff0) {
+        snprintf(err, errcap, "WAV output is too long");
+        return -1;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        snprintf(err, errcap, "cannot write %s", path);
+        return -1;
+    }
+    const uint32_t data_bytes = (uint32_t)n * 2u;
+    const uint32_t riff = 36u + data_bytes;
+    unsigned char h[44];
+    memcpy(h, "RIFF", 4);
+    h[4] = (unsigned char)riff; h[5] = (unsigned char)(riff >> 8);
+    h[6] = (unsigned char)(riff >> 16); h[7] = (unsigned char)(riff >> 24);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    h[16] = 16; h[17] = h[18] = h[19] = 0;
+    h[20] = 1; h[21] = 0;                 /* PCM */
+    h[22] = 1; h[23] = 0;                 /* mono */
+    h[24] = (unsigned char)rate; h[25] = (unsigned char)(rate >> 8);
+    h[26] = (unsigned char)(rate >> 16); h[27] = (unsigned char)(rate >> 24);
+    const uint32_t br = (uint32_t)rate * 2u;
+    h[28] = (unsigned char)br; h[29] = (unsigned char)(br >> 8);
+    h[30] = (unsigned char)(br >> 16); h[31] = (unsigned char)(br >> 24);
+    h[32] = 2; h[33] = 0;                 /* block align */
+    h[34] = 16; h[35] = 0;                /* bits */
+    memcpy(h + 36, "data", 4);
+    h[40] = (unsigned char)data_bytes; h[41] = (unsigned char)(data_bytes >> 8);
+    h[42] = (unsigned char)(data_bytes >> 16); h[43] = (unsigned char)(data_bytes >> 24);
+    if (fwrite(h, 1, 44, f) != 44) {
+        fclose(f);
+        snprintf(err, errcap, "cannot write %s", path);
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        float v = samples[i];
+        if (!(v == v)) v = 0.0f;
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        int16_t s = (int16_t)lrintf(v * 32767.0f);
+        unsigned char b[2] = { (unsigned char)((uint16_t)s & 0xff),
+                               (unsigned char)((uint16_t)s >> 8) };
+        if (fwrite(b, 1, 2, f) != 2) {
+            fclose(f);
+            snprintf(err, errcap, "cannot write %s", path);
+            return -1;
+        }
+    }
+    if (fclose(f) != 0) {
+        snprintf(err, errcap, "cannot close %s", path);
+        return -1;
+    }
+    return 0;
 }
 
 void mh_pcm_free(mh_pcm *a)
@@ -93,17 +156,244 @@ static int resample_channel(const float *in, size_t n_in, int in_rate,
     return 0;
 }
 
+static int ends_with_ci(const char *s, const char *suf)
+{
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && strcasecmp(s + a - b, suf) == 0;
+}
+
+/* decode interleaved PCM or float bytes to mono 16 kHz */
+static int decode_pcm(const unsigned char *data, size_t data_len, int fmt,
+                      int channels, int rate, int bits, mh_pcm *out,
+                      char *err, size_t errcap)
+{
+    if (!data || channels <= 0 || rate < AUDIO_MIN_RATE || rate > AUDIO_MAX_RATE) {
+        snprintf(err, errcap, "audio is missing a valid format");
+        return -1;
+    }
+    const int ok_pcm = fmt == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32);
+    const int ok_flt = fmt == 3 && (bits == 32 || bits == 64);
+    const int ok_law = (fmt == 6 || fmt == 7) && bits == 8;
+    if (!ok_pcm && !ok_flt && !ok_law) {
+        snprintf(err, errcap, "audio format %d with %d bits is not supported", fmt, bits);
+        return -1;
+    }
+    const size_t bps = (size_t)(bits / 8);
+    const size_t frame_bytes = bps * (size_t)channels;
+    if (frame_bytes == 0) return -1;
+    const size_t n_in = data_len / frame_bytes;
+    if ((double)n_in / (double)rate > (double)AUDIO_MAX_SECONDS) {
+        snprintf(err, errcap, "audio is longer than %d s", AUDIO_MAX_SECONDS);
+        return -1;
+    }
+    float *mono = malloc(sizeof(float) * (n_in ? n_in : 1));
+    if (!mono) {
+        snprintf(err, errcap, "out of memory for the audio samples");
+        return -1;
+    }
+    for (size_t i = 0; i < n_in; i++) {
+        double acc = 0.0;
+        for (int c = 0; c < channels; c++) {
+            const unsigned char *p = data + i * frame_bytes + (size_t)c * bps;
+            double v = 0.0;
+            if (fmt == 3 && bits == 32) {
+                uint32_t u = le32(p);
+                float f;
+                memcpy(&f, &u, sizeof f);
+                v = f;
+            } else if (fmt == 3 && bits == 64) {
+                uint64_t u = (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
+                double f;
+                memcpy(&f, &u, sizeof f);
+                v = f;
+            } else if (fmt == 7) {
+                int a = p[0] ^ 0x55;
+                int t = (a & 0x0f) << 4;
+                int seg = (a & 0x70) >> 4;
+                if (seg == 0) t += 8;
+                else if (seg == 1) t += 0x108;
+                else { t += 0x108; t <<= (seg - 1); }
+                v = ((a & 0x80) ? t : -t) / 32768.0;
+            } else if (fmt == 6) {
+                int u = ~p[0];
+                int t = ((u & 0x0f) << 3) + 0x84;
+                t <<= (u & 0x70) >> 4;
+                v = ((u & 0x80) ? (0x84 - t) : (t - 0x84)) / 32768.0;
+            } else if (bits == 8) {
+                v = ((double)p[0] - 128.0) / 128.0;
+            } else if (bits == 16) {
+                int16_t s = (int16_t)le16(p);
+                v = (double)s / 32768.0;
+            } else if (bits == 24) {
+                int32_t s = (int32_t)p[0] | ((int32_t)p[1] << 8) | ((int32_t)p[2] << 16);
+                if (s & 0x800000) s |= ~0xFFFFFF;
+                v = (double)s / 8388608.0;
+            } else {
+                int32_t s = (int32_t)le32(p);
+                v = (double)s / 2147483648.0;
+            }
+            if (!isfinite(v)) v = 0.0;
+            if (v > 1.0) v = 1.0;
+            if (v < -1.0) v = -1.0;
+            acc += v;
+        }
+        mono[i] = (float)(acc / (double)channels);
+    }
+    float *out_s = NULL;
+    size_t n_out = 0;
+    if (rate == 16000) {
+        out_s = mono;
+        n_out = n_in;
+        mono = NULL;
+    } else if (resample_channel(mono, n_in, rate, &out_s, &n_out, err, errcap) != 0) {
+        free(mono);
+        return -1;
+    }
+    free(mono);
+    if (n_out == 0) {
+        free(out_s);
+        snprintf(err, errcap, "audio holds no samples");
+        return -1;
+    }
+    out->samples = out_s;
+    out->n = (int)n_out;
+    out->seconds = (double)n_out / 16000.0;
+    return 0;
+}
+
+int mh_pcm_from_pcm16le(const unsigned char *data, size_t len, int rate, int channels,
+                        mh_pcm *out, char *err, size_t errcap)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    return decode_pcm(data, len, 1, channels, rate, 16, out, err, errcap);
+}
+
+static char *read_stdin_all(size_t *len)
+{
+    size_t cap = 1 << 16, n = 0;
+    char *b = malloc(cap);
+    if (!b) return NULL;
+    for (;;) {
+        if (n == cap) {
+            cap *= 2;
+            char *nb = realloc(b, cap);
+            if (!nb) { free(b); return NULL; }
+            b = nb;
+        }
+        size_t got = fread(b + n, 1, cap - n, stdin);
+        n += got;
+        if (got == 0) break;
+    }
+    *len = n;
+    return b;
+}
+
+static int avi_audio(const unsigned char *d, size_t len, const char *path,
+                     mh_pcm *out, char *err, size_t errcap)
+{
+    int fmt = 0, ch = 0, rate = 0, bits = 0;
+    unsigned char *ab = NULL;
+    size_t an = 0, acap = 0;
+    for (size_t i = 0; i + 20 < len; i++) {
+        if (memcmp(d + i, "strh", 4) != 0) continue;
+        uint32_t sz = le32(d + i + 4);
+        if (i + 8 + sz > len || sz < 8) continue;
+        const unsigned char *body = d + i + 8;
+        if (memcmp(body, "auds", 4) != 0) continue;
+        size_t j = i + 8 + sz + (sz & 1u);
+        for (int k = 0; k < 8 && j + 8 <= len; k++) {
+            uint32_t s2 = le32(d + j + 4);
+            if (j + 8 + s2 > len) break;
+            if (memcmp(d + j, "strf", 4) == 0 && s2 >= 16) {
+                const unsigned char *b = d + j + 8;
+                fmt = le16(b); ch = le16(b + 2); rate = (int)le32(b + 4);
+                bits = le16(b + 14);
+                if (fmt == 0xFFFE && s2 >= 26) fmt = le16(b + 24);
+                break;
+            }
+            if (memcmp(d + j, "strl", 4) == 0) break;
+            j += 8 + s2 + (s2 & 1u);
+        }
+        if (fmt) break;
+    }
+    if (!fmt) {
+        snprintf(err, errcap, "%s: AVI has no PCM audio stream", path);
+        return -1;
+    }
+    size_t pos = 12;
+    while (pos + 8 <= len) {
+        const unsigned char *ck = d + pos;
+        uint32_t sz = le32(d + pos + 4);
+        if (pos + 8 + (size_t)sz > len) break;
+        if (memcmp(ck, "LIST", 4) == 0 && sz >= 4) {
+            size_t q = pos + 12, qe = pos + 8 + sz;
+            while (q + 8 <= qe) {
+                uint32_t s2 = le32(d + q + 4);
+                if (q + 8 + (size_t)s2 > qe) break;
+                const unsigned char *id = d + q;
+                if (id[2] == 'w' && id[3] == 'b' && s2 > 0) {
+                    if (an + s2 > acap) {
+                        size_t nc = acap ? acap * 2 : 1 << 16;
+                        while (nc < an + s2) nc *= 2;
+                        unsigned char *nb = realloc(ab, nc);
+                        if (!nb) { free(ab); snprintf(err, errcap, "out of memory for AVI audio"); return -1; }
+                        ab = nb; acap = nc;
+                    }
+                    memcpy(ab + an, d + q + 8, s2);
+                    an += s2;
+                }
+                q += 8 + (size_t)s2 + (s2 & 1u);
+            }
+        }
+        pos += 8 + (size_t)sz + (sz & 1u);
+    }
+    if (an == 0) {
+        free(ab);
+        snprintf(err, errcap, "%s: AVI audio stream has no samples", path);
+        return -1;
+    }
+    int rc = decode_pcm(ab, an, fmt, ch, rate, bits, out, err, errcap);
+    free(ab);
+    return rc;
+}
+
 int mh_wav_load(const char *path, mh_pcm *out, char *err, size_t errcap)
 {
     if (!path || !*path || !out) return -1;
     memset(out, 0, sizeof *out);
     size_t len = 0;
-    char *buf = mh_read_file(path, &len);
+    char *buf = NULL;
+    if (strcmp(path, "-") == 0) {
+        buf = read_stdin_all(&len);
+        if (!buf) {
+            snprintf(err, errcap, "cannot read audio from stdin");
+            return -1;
+        }
+    } else {
+        if (ends_with_ci(path, ".pcm") || ends_with_ci(path, ".raw")) {
+            buf = mh_read_file(path, &len);
+            if (!buf) {
+                snprintf(err, errcap, "%s: cannot read the raw audio file", path);
+                return -1;
+            }
+            int rc = decode_pcm((const unsigned char *)buf, len, 1, 1, 16000, 16,
+                                out, err, errcap);
+            free(buf);
+            return rc;
+        }
+        buf = mh_read_file(path, &len);
+    }
     if (!buf) {
         snprintf(err, errcap, "%s: cannot read the audio file", path);
         return -1;
     }
     const unsigned char *d = (const unsigned char *)buf;
+    if (len >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "AVI ", 4) == 0) {
+        int rc = avi_audio(d, len, path, out, err, errcap);
+        free(buf);
+        return rc;
+    }
     if (len < 12 || memcmp(d, "RIFF", 4) != 0 || memcmp(d + 8, "WAVE", 4) != 0) {
         snprintf(err, errcap, "%s: not a RIFF WAVE file", path);
         free(buf);
@@ -135,89 +425,14 @@ int mh_wav_load(const char *path, mh_pcm *out, char *err, size_t errcap)
         free(buf);
         return -1;
     }
-    const int ok_pcm = fmt == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32);
-    const int ok_flt = fmt == 3 && (bits == 32 || bits == 64);
-    if (!ok_pcm && !ok_flt) {
-        snprintf(err, errcap, "%s: WAV format %d with %d bits is not supported",
-                 path, fmt, bits);
-        free(buf);
-        return -1;
-    }
-    const size_t bps = (size_t)(bits / 8);
-    const size_t frame_bytes = bps * (size_t)channels;
-    if (frame_bytes == 0) {
-        free(buf);
-        return -1;
-    }
-    const size_t n_in = data_len / frame_bytes;
-    if ((double)n_in / (double)rate > (double)AUDIO_MAX_SECONDS) {
-        snprintf(err, errcap, "%s: audio is longer than %d s", path, AUDIO_MAX_SECONDS);
-        free(buf);
-        return -1;
-    }
-    float *mono = malloc(sizeof(float) * (n_in ? n_in : 1));
-    if (!mono) {
-        snprintf(err, errcap, "out of memory for the audio samples");
-        free(buf);
-        return -1;
-    }
-    for (size_t i = 0; i < n_in; i++) {
-        double acc = 0.0;
-        for (int c = 0; c < channels; c++) {
-            const unsigned char *p = data + i * frame_bytes + (size_t)c * bps;
-            double v = 0.0;
-            if (fmt == 3 && bits == 32) {
-                uint32_t u = le32(p);
-                float f;
-                memcpy(&f, &u, sizeof f);
-                v = f;
-            } else if (fmt == 3 && bits == 64) {
-                uint64_t u = (uint64_t)le32(p) | ((uint64_t)le32(p + 4) << 32);
-                double f;
-                memcpy(&f, &u, sizeof f);
-                v = f;
-            } else if (bits == 8) {
-                v = ((double)p[0] - 128.0) / 128.0;
-            } else if (bits == 16) {
-                int16_t s = (int16_t)le16(p);
-                v = (double)s / 32768.0;
-            } else if (bits == 24) {
-                int32_t s = (int32_t)p[0] | ((int32_t)p[1] << 8) | ((int32_t)p[2] << 16);
-                if (s & 0x800000) s |= ~0xFFFFFF;
-                v = (double)s / 8388608.0;
-            } else {
-                int32_t s = (int32_t)le32(p);
-                v = (double)s / 2147483648.0;
-            }
-            if (!isfinite(v)) v = 0.0;
-            acc += v;
-        }
-        mono[i] = (float)(acc / (double)channels);
+    int rc = decode_pcm(data, data_len, fmt, channels, rate, bits, out, err, errcap);
+    if (rc != 0) {
+        char e2[256];
+        snprintf(e2, sizeof e2, "%s: %s", path, err && err[0] ? err : "cannot decode audio");
+        snprintf(err, errcap, "%s", e2);
     }
     free(buf);
-
-    float *out_s = NULL;
-    size_t n_out = 0;
-    if (rate == 16000) {
-        out_s = mono;
-        n_out = n_in;
-        mono = NULL;
-    } else {
-        if (resample_channel(mono, n_in, rate, &out_s, &n_out, err, errcap) != 0) {
-            free(mono);
-            return -1;
-        }
-    }
-    free(mono);
-    if (n_out == 0) {
-        free(out_s);
-        snprintf(err, errcap, "%s: audio holds no samples", path);
-        return -1;
-    }
-    out->samples = out_s;
-    out->n = (int)n_out;
-    out->seconds = (double)n_out / 16000.0;
-    return 0;
+    return rc;
 }
 
 /* ---- mel frontends ---------------------------------------------------- */

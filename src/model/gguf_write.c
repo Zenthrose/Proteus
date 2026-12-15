@@ -446,16 +446,17 @@ int gguf_write_test_model(const char *path, uint32_t seed, int style, char *err,
         vt++;
     }
     static char filler[128][16];
-    /* the last three slots are the image markers, so the tiny model can build an
-     * image prompt; a plain prompt never produces them */
-    while (vt < n_vocab - 3 && vt < 128) {
+    /* the last four slots are the media markers, so the tiny model can build
+     * image and video prompts; a plain prompt never produces them */
+    while (vt < n_vocab - 4 && vt < 128) {
         snprintf(filler[vt], sizeof filler[vt], "<f%d>", vt);
         tokens[vt] = filler[vt];
         vt++;
     }
     {
-        static char vis[3][20] = { "<|vision_start|>", "<|image|>", "<|vision_end|>" };
-        for (int i = 0; i < 3 && vt < n_vocab; i++) tokens[vt++] = vis[i];
+        static char vis[4][20] = { "<|vision_start|>", "<|image|>", "<|video|>",
+                                   "<|vision_end|>" };
+        for (int i = 0; i < 4 && vt < n_vocab; i++) tokens[vt++] = vis[i];
     }
     const char *merges[] = { "t h", "th e", "a n", "i n" };
     const int n_merges = 4;

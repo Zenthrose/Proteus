@@ -342,10 +342,66 @@ static int emit_audio(vb *b, mh_mmproj *p, mh_tokenizer *tok, const mh_vision_ou
     return 0;
 }
 
-int mh_vl_prompt_build(mh_mmproj *p, mh_tokenizer *tok, const char *text,
-                       const char *image_path, const char *audio_path,
-                       const char *video_path, int max_pixels, int add_bos,
-                       mh_vl_prompt *q, char *err, size_t errcap)
+typedef struct {
+    int kind, index;
+    double start, end;
+    const char *at;
+    size_t len;
+} vmark;
+
+/* Find the next media marker at or after `at`. Returns NULL when none is
+ * left. Malformed markers return -1 in *bad. */
+static const char *next_marker(const char *at, vmark *m, int *bad)
+{
+    static const char *names[3] = { "<image", "<audio", "<video" };
+    const char *best = NULL;
+    int bk = -1;
+    for (int k = 0; k < 3; k++) {
+        const char *h = strstr(at, names[k]);
+        if (h && (!best || h < best)) { best = h; bk = k; }
+    }
+    if (!best) return NULL;
+    const char *gt = strchr(best, '>');
+    if (!gt) { *bad = 1; return best; }
+    *bad = 0;
+    m->kind = bk;
+    m->index = 1;
+    m->start = m->end = 0;
+    m->at = best;
+    m->len = (size_t)(gt - best) + 1;
+    const char *q = best + strlen(names[bk]);
+    if (*q == ':') {
+        q++;
+        char *e;
+        long v = strtol(q, &e, 10);
+        if (e == q || v < 1 || v > 999) { *bad = 1; return best; }
+        m->index = (int)v;
+        q = e;
+        if (*q == ':') {
+            q++;
+            char *e2;
+            double st = strtod(q, &e2);
+            if (e2 == q || *e2 != '-') { *bad = 1; return best; }
+            q = e2 + 1;
+            char *e3;
+            double en = strtod(q, &e3);
+            if (e3 == q) { *bad = 1; return best; }
+            m->start = st;
+            m->end = en;
+            q = e3;
+        }
+        if (q != gt) { *bad = 1; return best; }
+    } else if (q != gt) {
+        /* "<image>" prefix that is part of other text, not a marker */
+        return NULL;
+    }
+    return best;
+}
+
+int mh_vl_prompt_build_assets(mh_mmproj *p, mh_tokenizer *tok, const char *text,
+                              const mh_media_list *media, int max_pixels,
+                              int max_video_frames, int add_bos,
+                              mh_vl_prompt *q, char *err, size_t errcap)
 {
     memset(q, 0, sizeof *q);
     if (!p || !p->open) {
@@ -353,152 +409,218 @@ int mh_vl_prompt_build(mh_mmproj *p, mh_tokenizer *tok, const char *text,
         return -1;
     }
     if (!text) text = "";
-    if (!image_path) image_path = "";
-    if (!audio_path) audio_path = "";
-    if (!video_path) video_path = "";
-    int mc[3] = { 0, 0, 0 };
-    const char *marks[3] = { MH_VL_MARKER, MH_VL_AUDIO_MARKER, MH_VL_VIDEO_MARKER };
-    const char *paths[3] = { image_path, audio_path, video_path };
-    const char *names[3] = { "image", "audio", "video" };
-    for (const char *at = text; *at;) {
-        const char *best = NULL;
-        int bi = -1;
-        for (int i = 0; i < 3; i++) {
-            const char *m = strstr(at, marks[i]);
-            if (m && (!best || m < best)) { best = m; bi = i; }
-        }
-        if (!best) break;
-        mc[bi]++;
-        at = best + strlen(marks[bi]);
+    mh_media_list empty;
+    if (!media) { memset(&empty, 0, sizeof empty); media = &empty; }
+    if (media->n > MH_VL_MAX_MEDIA) {
+        snprintf(err, errcap, "at most %d media assets are supported", MH_VL_MAX_MEDIA);
+        return -1;
     }
-    int n_marks = mc[0] + mc[1] + mc[2];
-    for (int i = 0; i < 3; i++) {
-        if (paths[i][0] && mc[i] == 0) {
-            snprintf(err, errcap, "the prompt has no %s marker, but %s is attached",
-                     i == 0 ? MH_VL_MARKER : i == 1 ? MH_VL_AUDIO_MARKER : MH_VL_VIDEO_MARKER,
-                     names[i]);
+    if (max_video_frames <= 0) max_video_frames = MH_VIDEO_DEFAULT_FRAMES;
+
+    vmark marks[VL_MAX_BLOCKS];
+    int n_marks = 0;
+    const char *at = text;
+    while (*at) {
+        int bad = 0;
+        vmark m;
+        const char *hit = next_marker(at, &m, &bad);
+        if (!hit) break;
+        if (bad) {
+            snprintf(err, errcap, "malformed media marker near %.24s", hit);
             return -1;
         }
-        if (!paths[i][0] && mc[i] > 0) {
-            snprintf(err, errcap, "the prompt has %s, but no %s is attached",
-                     i == 0 ? MH_VL_MARKER : i == 1 ? MH_VL_AUDIO_MARKER : MH_VL_VIDEO_MARKER,
-                     names[i]);
+        if (n_marks >= VL_MAX_BLOCKS) {
+            snprintf(err, errcap, "the prompt holds more than %d media markers",
+                     VL_MAX_BLOCKS);
             return -1;
         }
+        marks[n_marks++] = m;
+        at = hit + m.len;
     }
     if (n_marks == 0) {
         snprintf(err, errcap, "the prompt has no media marker");
         return -1;
     }
-    if (n_marks > VL_MAX_BLOCKS) {
-        snprintf(err, errcap, "the prompt holds %d media markers; %d is the limit",
-                 n_marks, VL_MAX_BLOCKS);
-        return -1;
+    /* check all referenced assets exist before encoding */
+    int kind_count[3] = { 0, 0, 0 };
+    for (int i = 0; i < media->n; i++) kind_count[(int)media->refs[i].kind]++;
+    for (int i = 0; i < n_marks; i++) {
+        vmark *m = &marks[i];
+        if (m->index > kind_count[m->kind]) {
+            const char *nm = m->kind == 0 ? "image" : m->kind == 1 ? "audio" : "video";
+            snprintf(err, errcap, "%s asset %d is not attached (%d attached)", nm,
+                     m->index, kind_count[m->kind]);
+            return -1;
+        }
+        if (m->start > 0 || m->end > 0) {
+            if (m->kind == MH_MEDIA_IMAGE) {
+                snprintf(err, errcap, "time segments are supported only on <audio> and <video>");
+                return -1;
+            }
+            if (m->end <= m->start) {
+                snprintf(err, errcap, "%s segment end must be after its start",
+                         m->kind == MH_MEDIA_AUDIO ? "audio" : "video");
+                return -1;
+            }
+        }
     }
-    if (mc[1] && p->atype == MH_MMPROJ_AUDIO_NONE) {
+    if (kind_count[1] && p->atype == MH_MMPROJ_AUDIO_NONE) {
         snprintf(err, errcap, "the prompt has <audio>, but the projector has no audio tower");
         return -1;
     }
-    if (mc[2] && p->type == MH_MMPROJ_NONE) {
-        snprintf(err, errcap, "the prompt has <video>, but the projector has no vision tower");
+    if ((kind_count[0] || kind_count[2]) && p->type == MH_MMPROJ_NONE) {
+        snprintf(err, errcap, "the prompt has image or video markers, but the projector has no vision tower");
         return -1;
     }
 
-    mh_vision_out vi, va, vv;
-    memset(&vi, 0, sizeof vi);
-    memset(&va, 0, sizeof va);
-    memset(&vv, 0, sizeof vv);
-    int have_i = 0, have_a = 0, have_v = 0;
-    if (image_path[0]) {
-        imgids ids0;
-        if (image_ids(p, tok, &ids0, err, errcap) != 0) goto fail;
-        mh_image img;
-        memset(&img, 0, sizeof img);
-        if (mh_image_load(image_path, &img, err, errcap) != 0) goto fail;
-        if (vision_encode(p, &img, max_pixels, &vi, err, errcap) != 0) {
-            mh_image_free(&img);
-            goto fail;
-        }
-        mh_image_free(&img);
-        have_i = 1;
-    }
-    if (audio_path[0]) {
-        if (vision_encode_audio(p, audio_path, &va, err, errcap) != 0) goto fail;
-        have_a = 1;
-    }
-    if (video_path[0]) {
-        mh_video vid;
-        memset(&vid, 0, sizeof vid);
-        if (mh_video_load(video_path, &vid, err, errcap) != 0) goto fail;
-        if (vision_encode_frames(p, vid.frames, vid.n_frames, max_pixels, &vv,
-                                 err, errcap) != 0) {
-            mh_video_free(&vid);
-            goto fail;
-        }
-        mh_video_free(&vid);
-        have_v = 1;
-    }
+    mh_vision_out enc[MH_VL_MAX_MEDIA];
+    int have_enc[MH_VL_MAX_MEDIA];
+    mh_vision_out seg[VL_MAX_BLOCKS];
+    int have_seg[VL_MAX_BLOCKS];
+    memset(enc, 0, sizeof enc);
+    memset(have_enc, 0, sizeof have_enc);
+    memset(seg, 0, sizeof seg);
+    memset(have_seg, 0, sizeof have_seg);
+    int n_embd = 0, n_deep = 0, n_tokens = 0;
+    int rc = -1;
 
-    int n_embd = 0, n_deep = 0;
-    if (have_i) { n_embd = vi.n_embd; n_deep = vi.n_deep; }
-    if (have_a && !n_embd) n_embd = va.n_embd;
-    if (have_v) { if (!n_embd) { n_embd = vv.n_embd; n_deep = vv.n_deep; } }
+    /* Select the temporal slices of an encoded video that overlap [st, en).
+     * The returned view borrows the parent rows and time arrays. */
+    mh_vision_out vview[VL_MAX_BLOCKS];
+    int have_vview[VL_MAX_BLOCKS];
+    memset(have_vview, 0, sizeof have_vview);
+
+    for (int i = 0; i < n_marks; i++) {
+        vmark *m = &marks[i];
+        int ai = -1, seen = 0;
+        for (int k = 0; k < media->n; k++) {
+            if ((int)media->refs[k].kind != m->kind) continue;
+            if (++seen == m->index) { ai = k; break; }
+        }
+        if (ai < 0) { snprintf(err, errcap, "media asset is missing"); goto out; }
+        const mh_media_ref *r = &media->refs[ai];
+        double st = m->start > 0 ? m->start : r->start;
+        double en = m->end > 0 ? m->end : r->end;
+        mh_vision_out *o = NULL;
+        if (m->kind == MH_MEDIA_AUDIO && (st > 0 || en > 0)) {
+            if (vision_encode_audio_seg(p, r->path, st, en, &seg[i], err, errcap) != 0)
+                goto out;
+            have_seg[i] = 1;
+            o = &seg[i];
+        } else {
+            if (!have_enc[ai]) {
+                int er;
+                if (m->kind == MH_MEDIA_IMAGE)
+                    er = vision_encode_image_path(p, r->path, max_pixels, &enc[ai], err, errcap);
+                else if (m->kind == MH_MEDIA_AUDIO)
+                    er = vision_encode_audio_seg(p, r->path, r->start, r->end, &enc[ai], err, errcap);
+                else
+                    er = vision_encode_video_path(p, r->path, max_pixels, max_video_frames,
+                                                  &enc[ai], err, errcap);
+                if (er != 0) goto out;
+                have_enc[ai] = 1;
+            }
+            const mh_vision_out *full = &enc[ai];
+            if (m->kind == MH_MEDIA_VIDEO && (st > 0 || en > 0)) {
+                const int slices = full->n_slices > 0 ? full->n_slices : 1;
+                const int stoks = full->slice_tokens > 0 ? full->slice_tokens
+                                                         : full->n_tokens / slices;
+                if (full->n_slice_times != slices || !full->slice_t0 || !full->slice_t1) {
+                    snprintf(err, errcap, "this video has no per-slice timing");
+                    goto out;
+                }
+                int first = -1, count = 0;
+                for (int s = 0; s < slices; s++) {
+                    if (!(full->slice_t1[s] > st && full->slice_t0[s] < en)) continue;
+                    if (first < 0) first = s;
+                    count++;
+                }
+                if (first < 0 || count <= 0) {
+                    snprintf(err, errcap, "video segment %g-%g selects no frames", st, en);
+                    goto out;
+                }
+                mh_vision_out *v = &vview[i];
+                memset(v, 0, sizeof *v);
+                *v = *full;
+                v->embd = full->embd + (size_t)first * (size_t)stoks * (size_t)full->n_embd;
+                for (int d = 0; d < full->n_deep; d++)
+                    v->deep[d] = full->deep[d] + (size_t)first * (size_t)stoks * (size_t)full->n_embd;
+                v->n_tokens = count * stoks;
+                v->n_slices = count;
+                v->slice_tokens = stoks;
+                v->slice_t0 = full->slice_t0 + first;
+                v->slice_t1 = full->slice_t1 + first;
+                v->n_slice_times = count;
+                have_vview[i] = 1;
+                o = v;
+            } else {
+                o = &enc[ai];
+            }
+        }
+        n_tokens += o->n_tokens;
+        if (!n_embd) { n_embd = o->n_embd; n_deep = o->n_deep; }
+    }
     if (!n_embd) n_embd = p->out_dim;
     if (n_deep > MH_MMPROJ_MAX_DEEP) n_deep = MH_MMPROJ_MAX_DEEP;
 
     vb b;
     vb_init(&b, n_embd, n_deep);
-    if (vb_grow(&b, 64, err, errcap) != 0) goto fail;
+    if (vb_grow(&b, 64, err, errcap) != 0) goto out;
     imgids iids;
     memset(&iids, 0, sizeof iids);
-    if (have_i && image_ids(p, tok, &iids, err, errcap) != 0) goto fail;
+    if (kind_count[0] && image_ids(p, tok, &iids, err, errcap) != 0) goto out;
 
     const size_t seg_cap = strlen(text) * 4 + 64;
     int *seg_ids = malloc(sizeof(int) * seg_cap);
-    char *seg = malloc(strlen(text) + 1);
-    if (!seg_ids || !seg) {
-        free(seg_ids); free(seg);
-        vb_free(&b);
+    char *sbuf = malloc(strlen(text) + 1);
+    if (!seg_ids || !sbuf) {
+        free(seg_ids); free(sbuf); vb_free(&b);
         snprintf(err, errcap, "out of memory for the prompt");
-        goto fail;
+        goto out;
     }
     int pos = 0, nrows = 0;
-    if (add_bos) {
-        const int bos = tok_bos(tok);
-        if (bos >= 0) {
-            if (vb_put_plain(&b, bos, pos++, err, errcap) != 0) {
-                free(seg_ids); free(seg); vb_free(&b); goto fail;
-            }
-            nrows++;
+    const int bos = tok_bos(tok);
+    if (add_bos && bos >= 0) {
+        if (vb_put_plain(&b, bos, pos++, err, errcap) != 0) {
+            free(seg_ids); free(sbuf); vb_free(&b); goto out;
         }
+        nrows++;
     }
-    const char *at = text;
-    for (;;) {
-        const char *best = NULL;
-        int bi = -1;
-        for (int i = 0; i < 3; i++) {
-            const char *m = strstr(at, marks[i]);
-            if (m && (!best || m < best)) { best = m; bi = i; }
-        }
-        const size_t l0 = best ? (size_t)(best - at) : strlen(at);
-        memcpy(seg, at, l0);
-        seg[l0] = 0;
-        if (vb_puts(&b, tok, seg, &pos, seg_ids, (int)seg_cap, &nrows,
+    const char *cur = text;
+    for (int i = 0; i < n_marks; i++) {
+        vmark *m = &marks[i];
+        const size_t l0 = (size_t)(m->at - cur);
+        memcpy(sbuf, cur, l0);
+        sbuf[l0] = 0;
+        if (vb_puts(&b, tok, sbuf, &pos, seg_ids, (int)seg_cap, &nrows,
                     err, errcap) != 0) {
-            free(seg_ids); free(seg); vb_free(&b); goto fail;
+            free(seg_ids); free(sbuf); vb_free(&b); goto out;
         }
-        if (!best) break;
-        int rc = 0;
-        if (bi == 0) rc = emit_image(&b, p, tok, &vi, &iids, &pos, &nrows, err, errcap);
-        else if (bi == 1) rc = emit_audio(&b, p, tok, &va, &pos, &nrows, err, errcap);
-        else rc = emit_video(&b, p, tok, &vv, &pos, &nrows, err, errcap);
-        if (rc != 0) {
-            free(seg_ids); free(seg); vb_free(&b); goto fail;
+        int ai = -1, seen = 0;
+        for (int k = 0; k < media->n; k++) {
+            if ((int)media->refs[k].kind != m->kind) continue;
+            if (++seen == m->index) { ai = k; break; }
         }
-        at = best + strlen(marks[bi]);
+        const mh_vision_out *o = have_seg[i] ? &seg[i]
+                                 : have_vview[i] ? &vview[i] : &enc[ai];
+        int er = 0;
+        if (m->kind == MH_MEDIA_IMAGE)
+            er = emit_image(&b, p, tok, o, &iids, &pos, &nrows, err, errcap);
+        else if (m->kind == MH_MEDIA_AUDIO)
+            er = emit_audio(&b, p, tok, o, &pos, &nrows, err, errcap);
+        else
+            er = emit_video(&b, p, tok, o, &pos, &nrows, err, errcap);
+        if (er != 0) {
+            free(seg_ids); free(sbuf); vb_free(&b); goto out;
+        }
+        cur = m->at + m->len;
+    }
+    if (vb_puts(&b, tok, cur, &pos, seg_ids, (int)seg_cap, &nrows,
+                err, errcap) != 0) {
+        free(seg_ids); free(sbuf); vb_free(&b); goto out;
     }
     free(seg_ids);
-    free(seg);
+    free(sbuf);
 
     q->ids = b.ids;
     q->n = b.n;
@@ -510,26 +632,41 @@ int mh_vl_prompt_build(mh_mmproj *p, mh_tokenizer *tok, const char *text,
         b.deep[d] = NULL;
     }
     q->n_deep = n_deep;
-    q->n_tokens = (have_i ? vi.n_tokens * mc[0] : 0) +
-                  (have_a ? va.n_tokens * mc[1] : 0) +
-                  (have_v ? vv.n_tokens * mc[2] : 0);
+    q->n_tokens = n_tokens;
     q->next_pos = pos;
-    /* free the remaining builder parts that q took */
-    b.ids = NULL;
-    b.pos3 = NULL;
-    b.embd = NULL;
-    b.is_img = NULL;
-    vision_free(&vi);
-    vision_free(&va);
-    vision_free(&vv);
-    return 0;
+    b.ids = NULL; b.pos3 = NULL; b.embd = NULL; b.is_img = NULL;
+    rc = 0;
+out:
+    for (int i = 0; i < MH_VL_MAX_MEDIA; i++) if (have_enc[i]) vision_free(&enc[i]);
+    for (int i = 0; i < VL_MAX_BLOCKS; i++) if (have_seg[i]) vision_free(&seg[i]);
+    if (rc != 0) mh_vl_prompt_free(q);
+    return rc;
+}
 
-fail:
-    vision_free(&vi);
-    vision_free(&va);
-    vision_free(&vv);
-    mh_vl_prompt_free(q);
-    return -1;
+int mh_vl_prompt_build(mh_mmproj *p, mh_tokenizer *tok, const char *text,
+                       const char *image_path, const char *audio_path,
+                       const char *video_path, int max_pixels, int add_bos,
+                       mh_vl_prompt *q, char *err, size_t errcap)
+{
+    mh_media_list ml;
+    memset(&ml, 0, sizeof ml);
+    if (image_path && *image_path) {
+        ml.refs[ml.n].kind = MH_MEDIA_IMAGE;
+        snprintf(ml.refs[ml.n].path, sizeof ml.refs[ml.n].path, "%s", image_path);
+        ml.n++;
+    }
+    if (audio_path && *audio_path) {
+        ml.refs[ml.n].kind = MH_MEDIA_AUDIO;
+        snprintf(ml.refs[ml.n].path, sizeof ml.refs[ml.n].path, "%s", audio_path);
+        ml.n++;
+    }
+    if (video_path && *video_path) {
+        ml.refs[ml.n].kind = MH_MEDIA_VIDEO;
+        snprintf(ml.refs[ml.n].path, sizeof ml.refs[ml.n].path, "%s", video_path);
+        ml.n++;
+    }
+    return mh_vl_prompt_build_assets(p, tok, text, &ml, max_pixels,
+                                     MH_VIDEO_DEFAULT_FRAMES, add_bos, q, err, errcap);
 }
 
 void mh_vl_prompt_free(mh_vl_prompt *q)

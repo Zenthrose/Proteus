@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include "model/tokenizer.h"
+#include "vision/vlprompt.h"
 
 typedef struct mh_session mh_session;
 
@@ -94,12 +95,28 @@ const char *session_video(const mh_session *s);
 /* Largest image side budget in pixels for the vision tower (0 = 768 x 768). */
 void        session_set_max_pixels(mh_session *s, int px);
 int         session_max_pixels(const mh_session *s);
+/* Maximum video frames to keep (0 = MH_VIDEO_DEFAULT_FRAMES). */
+void        session_set_video_frames(mh_session *s, int frames);
+int         session_video_frames(const mh_session *s);
 
 /* One turn. Returns 0, -1 on error, -2 when the turn does not fit the context,
  * -3 when it was cancelled. reply gets the visible text. */
 int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
                 float top_p, int greedy, const mh_gen_cb *cb, mh_stats *st,
                 char *reply, size_t replycap, char *err, size_t errcap);
+/* Ask with an explicit per-prompt media list (history turns keep their own
+ * assets). NULL media uses the session's current image/audio/video. */
+int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *media,
+                      int max_tokens, float temp, float top_p, int greedy,
+                      const mh_gen_cb *cb, mh_stats *st, char *reply,
+                      size_t replycap, char *err, size_t errcap);
+/* Synthesize speech with the lfm3a_gen decoder of the attached projector.
+ * text is spoken in language (NULL/"en" = American English) with voice
+ * ("female" default or "male"). max_frames <= 0 uses 512. temp < 0 keeps
+ * the model's sampling temperature. Writes a mono 24 kHz 16-bit WAV. */
+int session_speak(mh_session *s, const char *text, const char *voice,
+                  const char *language, const char *wav_path, int max_frames,
+                  float temp, unsigned seed, char *err, size_t errcap);
 void session_cancel(mh_session *s);
 int  session_busy(const mh_session *s);
 /* drop the kept token history, so the next turn prefills from zero */

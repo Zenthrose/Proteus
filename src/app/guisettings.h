@@ -25,6 +25,9 @@ typedef struct {
     char  project[MH_GS_PATH];
     char  mmproj[MH_GS_PATH];
     char  image[MH_GS_PATH];
+    char  audio[MH_GS_PATH];
+    char  video[MH_GS_PATH];
+    int   video_frames;      /* max video frames, 0 = default 64 */
     /* the memory vaults the agent may read and write, one "vault" line each */
     int   n_vaults;
     char  vault_name[MH_MEMORY_MAX][MH_MEMORY_NAME];

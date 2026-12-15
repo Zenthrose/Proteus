@@ -425,7 +425,27 @@ static int gguf_read(mh_gguf *g, const char *path, char *err, size_t errcap)
                 handled = read_scalar_u32(&r, type, &g->audio_window) == 0;
             }
         } else if (strncmp(key, "clip.gen.", 9) == 0) {
-            /* the speech decoder sits next to the audio tower; not run here */
+            /* the speech decoder sits next to the audio tower */
+            if (strcmp(key, "clip.gen.audio.projector_type") == 0 && type == GV_STRING) {
+                char *s = NULL;
+                if (rd_string(&r, &s, 0) == 0) {
+                    snprintf(g->gen_audio_type, sizeof g->gen_audio_type, "%s", s);
+                    free(s);
+                    handled = 1;
+                }
+            } else if (strcmp(key, "clip.gen.audio.sampling.temp") == 0) {
+                handled = read_scalar_f32(&r, type, &g->gen_temp) == 0;
+            } else if (strcmp(key, "clip.gen.audio.sampling.penalty_repeat") == 0) {
+                handled = read_scalar_f32(&r, type, &g->gen_penalty_repeat) == 0;
+            } else if (strcmp(key, "clip.gen.audio.sampling.top_k") == 0) {
+                uint32_t v = 0;
+                handled = read_scalar_u32(&r, type, &v) == 0;
+                if (handled) g->gen_top_k = (int)v;
+            } else if (strcmp(key, "clip.gen.audio.sampling.penalty_last_n") == 0) {
+                uint32_t v = 0;
+                handled = read_scalar_u32(&r, type, &v) == 0;
+                if (handled) g->gen_penalty_last_n = (int)v;
+            }
         } else if (key_is(key, "block_count")) {
             handled = read_scalar_u32(&r, type, &g->n_layer) == 0;
         } else if (key_is(key, "embedding_length")) {

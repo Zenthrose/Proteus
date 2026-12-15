@@ -196,6 +196,11 @@ int  fwd_forward(mh_ctx *c, int token, int pos, float **logits_out);
 /* the same slice runner with an image input, for a vision-language model */
 int  fwd_forward_vl(mh_ctx *c, const int *tokens, int n, int pos,
                     const mh_fwd_vl *vl, float **logits_out);
+/* The same slice runner, and the final row after the output norm (n_embd
+ * floats). When want_logits is 0 the output matrix read is skipped. */
+int  fwd_forward_vl_hidden(mh_ctx *c, const int *tokens, int n, int pos,
+                           const mh_fwd_vl *vl, float **logits_out,
+                           float *hidden_out, int want_logits);
 /* runs n tokens that start at pos and share each weight read; returns the
  * logits of the last token. n must be 1..c.bat. */
 int  fwd_forward_batch(mh_ctx *c, const int *tokens, int n, int pos, float **logits_out);

@@ -135,5 +135,9 @@ typedef struct {
 /* Read the file and find every tensor. Returns 0 on success. */
 int  mmproj_open(mh_mmproj *p, const char *path, char *err, size_t errcap);
 void mmproj_close(mh_mmproj *p);
+/* Tensor index by name, or -1 when the file has no such tensor. */
+int  mmproj_find_tensor(mh_mmproj *p, const char *name);
+/* 1 when the projector carries the lfm3a_gen speech decoder tensors. */
+int  mmproj_has_lfm3_gen(mh_mmproj *p);
 
 #endif

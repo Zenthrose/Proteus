@@ -22,6 +22,7 @@
 #include "model/weightstore.h"
 #include "vision/mmproj.h"
 #include "vision/vlprompt.h"
+#include "vision/vlvideo.h"
 
 typedef struct {
     const char *model;
@@ -30,7 +31,12 @@ typedef struct {
     const char *image;        /* image for this turn, where the prompt says <image> */
     const char *audio;        /* audio (WAV) for this turn, where it says <audio> */
     const char *video;        /* video (frame folder or .y4m), where it says <video> */
+    const char *speech;       /* --speech: write LFM3 speech WAV here */
+    const char *voice;        /* --voice: female or male */
+    const char *lang;         /* --lang: TTS language code */
+    int speech_frames;        /* --speech-frames: max codec frames */
     int max_pixels;           /* size budget for the vision tower */
+    int video_frames;         /* max video frames (0 = default) */
     const char *isa;
     int n_predict;
     int n_ctx;
@@ -88,6 +94,11 @@ static void usage(void)
         "  --video <path>      send this video; the prompt uses it at <video>\n"
         "                      (folder of frames or 8-bit 420 .y4m; one image is one frame)\n"
         "  --max-pixels <n>    size budget for the vision tower, per frame (default 589824)\n"
+        "  --video-frames <n>  keep at most n evenly spaced video frames (64 default)\n"
+        "  --speech <out.wav>  speak -p text with LFM3-Omni (lfm3a_gen; needs --mmproj)\n"
+        "  --voice <v>         TTS voice: female (default) or male\n"
+        "  --lang <code>       TTS language code (default en = American English)\n"
+        "  --speech-frames <n> stop after n speech frames (default 512)\n"
         "  -n <tokens>         tokens to generate (default 64)\n"
         "  --chat              chat from stdin, one line a turn, in the model's own template\n"
         "  --no-bos            do not add the bos token to the prompt, even when the\n"
@@ -601,28 +612,87 @@ static void session_opts_from(const opts_t *o, mh_session_opts *so)
     so->seed = o->seed;
 }
 
-/* Put a marker for each attached asset at the front when the text has none.
- * An asset stays attached for every turn. Returns a new string, or NULL when
- * the line needs no change. */
-static char *media_prefix(const char *text, const char *image, const char *audio,
-                          const char *video)
+/* Parse comma-separated paths into a media list. Each entry may end in
+ * @start-end (seconds) for audio and video segments. */
+static int parse_media_list(int kind, const char *spec, mh_media_list *ml,
+                            char *err, size_t errcap)
 {
-    const char *m[3] = { "<image>", "<audio>", "<video>" };
-    const char *have[3] = { image, audio, video };
-    const char *add[3] = { NULL, NULL, NULL };
+    if (!spec || !*spec) return 0;
+    const char *p = spec;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        while (len && (*p == ' ')) { p++; len--; }
+        while (len && (p[len - 1] == ' ')) len--;
+        if (len == 0) { if (!comma) break; p = comma + 1; continue; }
+        if (ml->n >= MH_VL_MAX_MEDIA) {
+            snprintf(err, errcap, "at most %d media assets are supported", MH_VL_MAX_MEDIA);
+            return -1;
+        }
+        char item[1024];
+        if (len >= sizeof item) len = sizeof item - 1;
+        memcpy(item, p, len);
+        item[len] = 0;
+        mh_media_ref *r = &ml->refs[ml->n];
+        memset(r, 0, sizeof *r);
+        r->kind = (mh_media_kind)kind;
+        char *at = strrchr(item, '@');
+        if (at && (kind == MH_MEDIA_AUDIO || kind == MH_MEDIA_VIDEO)) {
+            char *e1, *e2;
+            double st = strtod(at + 1, &e1);
+            if (e1 != at + 1 && *e1 == '-') {
+                double en = strtod(e1 + 1, &e2);
+                if (e2 != e1 + 1 && *e2 == 0 && en > st) {
+                    r->start = st;
+                    r->end = en;
+                    *at = 0;
+                }
+            }
+        }
+        if (!item[0]) { if (!comma) break; p = comma + 1; continue; }
+        snprintf(r->path, sizeof r->path, "%s", item);
+        ml->n++;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+static int cli_media_list(const opts_t *o, mh_media_list *ml, char *err, size_t errcap)
+{
+    memset(ml, 0, sizeof *ml);
+    if (parse_media_list(MH_MEDIA_IMAGE, o->image, ml, err, errcap) != 0) return -1;
+    if (parse_media_list(MH_MEDIA_AUDIO, o->audio, ml, err, errcap) != 0) return -1;
+    if (parse_media_list(MH_MEDIA_VIDEO, o->video, ml, err, errcap) != 0) return -1;
+    return 0;
+}
+
+/* Prefix a marker for each attached asset when the text has no marker of that
+ * kind. Multiple assets get numbered markers. */
+static char *media_prefix_list(const char *text, const mh_media_list *ml)
+{
+    static const char *pref[3] = { "<image", "<audio", "<video" };
+    static const char *sing[3] = { "<image>", "<audio>", "<video>" };
+    static const char *fm[3] = { "<image:%d>", "<audio:%d>", "<video:%d>" };
+    int count[3] = { 0, 0, 0 };
+    for (int i = 0; i < ml->n; i++) count[(int)ml->refs[i].kind]++;
     size_t extra = 0;
-    for (int i = 0; i < 3; i++) {
-        if (have[i] && have[i][0] && !strstr(text, m[i])) {
-            add[i] = m[i];
-            extra += strlen(m[i]);
+    char head[512];
+    head[0] = 0;
+    for (int k = 0; k < 3; k++) {
+        if (!count[k] || strstr(text, pref[k])) continue;
+        for (int j = 1; j <= count[k]; j++) {
+            char one[32];
+            if (count[k] == 1) snprintf(one, sizeof one, "%s", sing[k]);
+            else snprintf(one, sizeof one, fm[k], j);
+            if (strlen(head) + strlen(one) + 1 < sizeof head) strcat(head, one);
+            extra += strlen(one);
         }
     }
     if (!extra) return NULL;
     char *out = mh_alloc(strlen(text) + extra + 1);
     if (!out) return NULL;
-    out[0] = 0;
-    for (int i = 0; i < 3; i++) if (add[i]) strcat(out, add[i]);
-    strcat(out, text);
+    snprintf(out, strlen(text) + extra + 1, "%s%s", head, text);
     return out;
 }
 
@@ -650,10 +720,13 @@ static int run_chat_cli(opts_t *o)
         return 1;
     }
     session_set_max_pixels(s, o->max_pixels);
-    /* a chat with media shows it every turn, the way the window does */
-    if (o->image) session_set_image(s, o->image);
-    if (o->audio) session_set_audio(s, o->audio);
-    if (o->video) session_set_video(s, o->video);
+    if (o->video_frames > 0) session_set_video_frames(s, o->video_frames);
+    mh_media_list ml;
+    if (cli_media_list(o, &ml, err, sizeof err) != 0) {
+        MH_ERR("%s", err);
+        session_close(s);
+        return 1;
+    }
 
     enum { CHAT_MSGS = 40 };
     mh_msg msgs[CHAT_MSGS];
@@ -689,7 +762,7 @@ static int run_chat_cli(opts_t *o)
         }
         /* an image goes where the line says <image>; without a marker it comes
          * first, as it does in the one shot path */
-        char *u = media_prefix(line, o->image, o->audio, o->video);
+        char *u = media_prefix_list(line, &ml);
         if (!u) u = strdup(line);
         if (!u) { MH_ERR("out of memory"); rc = 1; break; }
         own[n] = u;
@@ -701,7 +774,7 @@ static int run_chat_cli(opts_t *o)
         mh_gen_cb cb = { cli_text, NULL, NULL };
         mh_stats st;
         const double t0 = mh_now();
-        int arc = session_ask(s, prompt, o->n_predict,
+        int arc = session_ask_media(s, prompt, ml.n ? &ml : NULL, o->n_predict,
                               o->temp >= 0.0f ? o->temp : 0.7f,
                               o->top_p >= 0.0f ? o->top_p : 0.95f, o->greedy,
                               &cb, &st, reply, pcap, err, sizeof err);
@@ -761,18 +834,21 @@ static int run_image_cli(opts_t *o)
         return 1;
     }
     session_set_max_pixels(s, o->max_pixels);
-    session_set_image(s, o->image);
-    session_set_audio(s, o->audio);
-    session_set_video(s, o->video);
-
-    const int n_media = (o->image ? 1 : 0) + (o->audio ? 1 : 0) + (o->video ? 1 : 0);
+    if (o->video_frames > 0) session_set_video_frames(s, o->video_frames);
+    mh_media_list ml;
+    if (cli_media_list(o, &ml, err, sizeof err) != 0) {
+        MH_ERR("%s", err);
+        session_close(s);
+        return 1;
+    }
+    const int n_media = ml.n;
     const char *def = n_media > 1 ? "Describe the media."
                     : o->audio ? "Describe the audio."
                     : o->video ? "Describe the video." : "Describe the image.";
     const char *text = o->prompt ? o->prompt : def;
     /* each asset goes where the prompt says its marker; when it says nothing,
      * the marker comes first */
-    char *user = media_prefix(text, o->image, o->audio, o->video);
+    char *user = media_prefix_list(text, &ml);
     if (!user) {
         user = mh_alloc(strlen(text) + 1);
         if (user) snprintf(user, strlen(text) + 1, "%s", text);
@@ -796,7 +872,7 @@ static int run_image_cli(opts_t *o)
     mh_gen_cb cb = { cli_text, NULL, NULL };
     mh_stats st;
     const double t0 = mh_now();
-    int rc = session_ask(s, prompt, o->n_predict,
+    int rc = session_ask_media(s, prompt, ml.n ? &ml : NULL, o->n_predict,
                          o->temp >= 0.0f ? o->temp : 0.7f,
                          o->top_p >= 0.0f ? o->top_p : 0.95f, o->greedy,
                          &cb, &st, reply, pcap, err, sizeof err);
@@ -811,6 +887,39 @@ static int run_image_cli(opts_t *o)
     free(user);
     free(prompt);
     free(reply);
+    session_close(s);
+    return rc == 0 ? 0 : 1;
+}
+
+static int run_speech_cli(opts_t *o)
+{
+    if (!o->mmproj) {
+        MH_ERR("--speech needs --mmproj <file> (the LFM3-Omni projector with lfm3a_gen)");
+        return 2;
+    }
+    if (!o->prompt || !*o->prompt) {
+        MH_ERR("--speech needs -p <text> to speak");
+        return 2;
+    }
+    char err[512] = { 0 };
+    mh_session_opts so;
+    session_opts_from(o, &so);
+    mh_session *s = session_open_opts(o->model, &so, err, sizeof err);
+    if (!s) {
+        MH_ERR("%s", err[0] ? err : "cannot open the session");
+        return 1;
+    }
+    if (session_set_mmproj(s, o->mmproj, err, sizeof err) != 0) {
+        MH_ERR("%s", err);
+        session_close(s);
+        return 1;
+    }
+    float temp = o->greedy ? 0.0f : o->temp;
+    int rc = session_speak(s, o->prompt, o->voice, o->lang, o->speech,
+                           o->speech_frames > 0 ? o->speech_frames : 512,
+                           temp, o->seed, err, sizeof err);
+    if (rc == -3) MH_ERR("cancelled");
+    else if (rc != 0) MH_ERR("%s", err[0] ? err : "speech synthesis failed");
     session_close(s);
     return rc == 0 ? 0 : 1;
 }
@@ -1009,6 +1118,11 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--audio") == 0 && i + 1 < argc) o.audio = argv[++i];
         else if (strcmp(a, "--video") == 0 && i + 1 < argc) o.video = argv[++i];
         else if (strcmp(a, "--max-pixels") == 0 && i + 1 < argc) o.max_pixels = atoi(argv[++i]);
+        else if (strcmp(a, "--video-frames") == 0 && i + 1 < argc) o.video_frames = atoi(argv[++i]);
+        else if (strcmp(a, "--speech") == 0 && i + 1 < argc) o.speech = argv[++i];
+        else if (strcmp(a, "--voice") == 0 && i + 1 < argc) o.voice = argv[++i];
+        else if (strcmp(a, "--lang") == 0 && i + 1 < argc) o.lang = argv[++i];
+        else if (strcmp(a, "--speech-frames") == 0 && i + 1 < argc) o.speech_frames = atoi(argv[++i]);
         else if (strcmp(a, "--isa") == 0 && i + 1 < argc) o.isa = argv[++i];
         else if (strcmp(a, "-m") == 0 && i + 1 < argc) o.model = argv[++i];
         else if (strcmp(a, "-p") == 0 && i + 1 < argc) o.prompt = argv[++i];
@@ -1160,6 +1274,7 @@ int main(int argc, char **argv)
 
     if (!o.model) { usage(); return 2; }
     /* --chat reads its own lines, so it keeps the turn loop even with media */
+    if (o.speech) return run_speech_cli(&o);
     if ((o.image || o.audio || o.video) && !o.chat) return run_image_cli(&o);
     if (o.chat) return run_chat_cli(&o);
     return run_infer(&o);

@@ -29,6 +29,7 @@ void gui_settings_defaults(mh_gui_settings *s)
     s->approve = 1;      /* a fresh window asks before it changes anything */
     s->max_steps = 6;
     s->ctx = 0;
+    s->video_frames = 64;
     snprintf(s->system, sizeof s->system, "%s", mh_gui_default_system);
 }
 
@@ -37,6 +38,8 @@ void gui_settings_clamp(mh_gui_settings *s)
     if (s->maxtok < 8) s->maxtok = 512;
     if (s->max_steps < 1 || s->max_steps > 12) s->max_steps = 6;
     if (s->ctx < 0) s->ctx = 0;
+    if (s->video_frames <= 0) s->video_frames = 64;
+    if (s->video_frames > 256) s->video_frames = 256;
     if (!(s->temp >= 0.0f && s->temp <= 2.0f)) s->temp = 0.7f;
     if (!(s->topp > 0.0f && s->topp <= 1.0f)) s->topp = 0.95f;
 }
@@ -81,6 +84,9 @@ int gui_settings_save(const char *path, const mh_gui_settings *s)
     fprintf(f, "project %s\n", s->project);
     fprintf(f, "mmproj %s\n", s->mmproj);
     fprintf(f, "image %s\n", s->image);
+    fprintf(f, "audio %s\n", s->audio);
+    fprintf(f, "video %s\n", s->video);
+    fprintf(f, "vframes %d\n", s->video_frames);
     /* one line per memory vault: the name a tool call says, then the folder */
     for (int i = 0; i < s->n_vaults && i < MH_MEMORY_MAX; i++)
         fprintf(f, "vault %s %s\n", s->vault_name[i], s->vault_path[i]);
@@ -119,6 +125,9 @@ int gui_settings_load(const char *path, mh_gui_settings *s)
             else if (strcmp(key, "project") == 0) snprintf(s->project, sizeof s->project, "%s", v);
             else if (strcmp(key, "mmproj") == 0) snprintf(s->mmproj, sizeof s->mmproj, "%s", v);
             else if (strcmp(key, "image") == 0) snprintf(s->image, sizeof s->image, "%s", v);
+            else if (strcmp(key, "audio") == 0) snprintf(s->audio, sizeof s->audio, "%s", v);
+            else if (strcmp(key, "video") == 0) snprintf(s->video, sizeof s->video, "%s", v);
+            else if (strcmp(key, "vframes") == 0) s->video_frames = atoi(v);
             else if (strcmp(key, "vault") == 0) {
                 char nm[MH_MEMORY_NAME], pth[MH_MEMORY_PATH];
                 if (s->n_vaults < MH_MEMORY_MAX &&

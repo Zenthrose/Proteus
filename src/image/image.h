@@ -11,6 +11,9 @@ typedef struct {
 
 /* PNG, JPEG, BMP, PPM (P6) and PGM (P5). Returns 0 on success. */
 int  mh_image_load(const char *path, mh_image *img, char *err, size_t errcap);
+/* Decode one JPEG frame from memory (used by the AVI reader). */
+int  mh_image_load_jpeg_mem(const unsigned char *data, size_t len, mh_image *img,
+                            char *err, size_t errcap);
 void mh_image_free(mh_image *img);
 /* bilinear resize; src and dst must not be the same struct */
 int  mh_image_resize(const mh_image *src, int w, int h, mh_image *dst,

@@ -20,6 +20,8 @@
 #include "vision/vision.h"
 #include "vision/vlprompt.h"
 #include "vision/vlvideo.h"
+#include "vision/lfm3gen.h"
+#include "app/session.h"
 
 /* the resident float copy of a model, and the reference pass that uses it;
  * --refcheck sits above their definitions and needs to name them first */
@@ -1938,13 +1940,183 @@ static int selftest_media(void)
     return failures ? 1 : 0;
 }
 
+
+/* hardened media input: unusual WAV encodings, malformed files, long audio,
+ * and frame sampling/timing metadata. */
+static int selftest_media_hardening(void)
+{
+    char err[256] = { 0 };
+    int failures = 0;
+    printf("== media hardening: encodings, limits, segments, sampling ==\n");
+    const long pid = (long)getpid();
+    char p[256];
+
+    /* WAVE_FORMAT_EXTENSIBLE with PCM subformat */
+    snprintf(p, sizeof p, "/tmp/mh_selftest_%ld_ext.wav", pid);
+    {
+        const int rate = 16000, n = 8000;
+        const size_t data = (size_t)n * 2, fmt_sz = 40, total = 12 + 8 + (8 + fmt_sz) + 8 + data;
+        unsigned char *b = calloc(1, total);
+        size_t o = 0;
+        memcpy(b + o, "RIFF", 4); st_w32(b + o + 4, (unsigned)(total - 8)); o += 8;
+        memcpy(b + o, "WAVE", 4); o += 4;
+        memcpy(b + o, "fmt ", 4); st_w32(b + o + 4, (unsigned)fmt_sz); o += 8;
+        st_w16(b + o, 0xFFFE); st_w16(b + o + 2, 1);
+        st_w32(b + o + 4, (unsigned)rate); st_w32(b + o + 8, (unsigned)(rate * 2));
+        st_w16(b + o + 12, 2); st_w16(b + o + 14, 16); st_w16(b + o + 16, 22);
+        st_w16(b + o + 18, 16); st_w32(b + o + 20, 4);
+        st_w16(b + o + 24, 1); /* PCM subformat GUID starts here */
+        o += fmt_sz;
+        memcpy(b + o, "data", 4); st_w32(b + o + 4, (unsigned)data); o += 8;
+        mh_write_file(p, b, total);
+        free(b);
+        mh_pcm pcm;
+        memset(&pcm, 0, sizeof pcm);
+        const int rc = mh_wav_load(p, &pcm, err, sizeof err);
+        const int ok = rc == 0 && abs(pcm.n - n) <= 4;
+        printf("  WAVE_FORMAT_EXTENSIBLE PCM: %s\n", ok ? "ok" : "FAIL");
+        if (!ok) { failures++; MH_ERR("  %s", err); }
+        mh_pcm_free(&pcm);
+        unlink(p);
+    }
+
+    /* u-law and A-law 8-bit */
+    for (int fmt = 6; fmt <= 7; fmt++) {
+        snprintf(p, sizeof p, "/tmp/mh_selftest_%ld_law%d.wav", pid, fmt);
+        const int rate = 8000, n = 4000;
+        const size_t data = (size_t)n, total = 44 + data;
+        unsigned char *b = malloc(total);
+        memset(b, 0, total);
+        memcpy(b, "RIFF", 4); st_w32(b + 4, (unsigned)(36 + data));
+        memcpy(b + 8, "WAVEfmt ", 8); st_w32(b + 16, 16);
+        st_w16(b + 20, (unsigned)fmt); st_w16(b + 22, 1);
+        st_w32(b + 24, (unsigned)rate); st_w32(b + 28, (unsigned)rate);
+        st_w16(b + 32, 1); st_w16(b + 34, 8);
+        memcpy(b + 36, "data", 4); st_w32(b + 40, (unsigned)data);
+        for (int i = 0; i < n; i++) b[44 + i] = (unsigned char)(i * 7 + 13);
+        mh_write_file(p, b, total);
+        free(b);
+        mh_pcm pcm;
+        memset(&pcm, 0, sizeof pcm);
+        const int rc = mh_wav_load(p, &pcm, err, sizeof err);
+        const int ok = rc == 0 && pcm.n > 7000 && isfinite(pcm.samples[0]);
+        printf("  %s: %s\n", fmt == 6 ? "mu-law" : "A-law", ok ? "ok" : "FAIL");
+        if (!ok) { failures++; MH_ERR("  %s", err); }
+        mh_pcm_free(&pcm);
+        unlink(p);
+    }
+
+    /* raw PCM16 mono 16 kHz */
+    snprintf(p, sizeof p, "/tmp/mh_selftest_%ld_raw.pcm", pid);
+    {
+        const int n = 4000;
+        unsigned char *b = calloc(1, (size_t)n * 2);
+        for (int i = 0; i < n; i++) st_w16(b + i * 2, (unsigned)(short)(i % 1000));
+        mh_write_file(p, b, (size_t)n * 2);
+        free(b);
+        mh_pcm pcm;
+        memset(&pcm, 0, sizeof pcm);
+        const int rc = mh_wav_load(p, &pcm, err, sizeof err);
+        const int ok = rc == 0 && pcm.n == n;
+        printf("  raw PCM16: %s\n", ok ? "ok" : "FAIL");
+        if (!ok) failures++;
+        mh_pcm_free(&pcm);
+        unlink(p);
+    }
+
+    /* malformed WAV and Y4M */
+    snprintf(p, sizeof p, "/tmp/mh_selftest_%ld_bad.wav", pid);
+    {
+        const char *bad = "RIFF\x10\x00\x00\x00WAVEfmt ";
+        mh_write_file(p, bad, 16);
+        mh_pcm pcm;
+        memset(&pcm, 0, sizeof pcm);
+        err[0] = 0;
+        const int rc = mh_wav_load(p, &pcm, err, sizeof err);
+        const int ok = rc != 0 && err[0] != 0;
+        printf("  malformed WAV refused: %s\n", ok ? "ok" : "FAIL");
+        if (!ok) failures++;
+        unlink(p);
+    }
+    snprintf(p, sizeof p, "/tmp/mh_selftest_%ld_bad.y4m", pid);
+    {
+        const char *bad = "YUV4MPEG2 W4 H4 F25:1 C420\nFRAME\nxx";
+        mh_write_file(p, bad, strlen(bad));
+        mh_video v;
+        memset(&v, 0, sizeof v);
+        err[0] = 0;
+        const int rc = mh_video_load(p, &v, err, sizeof err);
+        const int ok = rc != 0 && err[0] != 0;
+        printf("  truncated Y4M refused: %s\n", ok ? "ok" : "FAIL");
+        if (!ok) failures++;
+        mh_video_free(&v);
+        unlink(p);
+    }
+
+    /* 31 s of audio: gemma4a makes two 30 s chunks */
+    {
+        mh_pcm pcm;
+        memset(&pcm, 0, sizeof pcm);
+        pcm.n = 31 * 16000;
+        pcm.seconds = 31.0;
+        pcm.samples = calloc((size_t)pcm.n, sizeof(float));
+        mh_mel_set ms;
+        memset(&ms, 0, sizeof ms);
+        const int rc = pcm.samples ? mh_mel_gemma4a(&pcm, 128, &ms, err, sizeof err) : -1;
+        const int ok = rc == 0 && ms.n_chunks == 2 &&
+                       ms.chunks[0].n_frames > 2900 && ms.chunks[1].n_frames > 50;
+        printf("  long audio 31 s -> %d mel chunks: %s\n", ms.n_chunks,
+               ok ? "ok" : "FAIL");
+        if (!ok) { failures++; if (err[0]) MH_ERR("  %s", err); }
+        mh_mel_set_free(&ms);
+        free(pcm.samples);
+    }
+
+    /* 10-frame Y4M sampled down to 3 evenly spaced frames with fps kept */
+    snprintf(p, sizeof p, "/tmp/mh_selftest_%ld_sample.y4m", pid);
+    {
+        unsigned char b[4096];
+        size_t o = 0;
+        const char *hdr = "YUV4MPEG2 W4 H4 F25:1 Ip A0:0 C420jpeg\n";
+        memcpy(b, hdr, strlen(hdr)); o = strlen(hdr);
+        for (int f = 0; f < 10; f++) {
+            memcpy(b + o, "FRAME\n", 6); o += 6;
+            for (int i = 0; i < 16; i++) b[o++] = (unsigned char)(40 + f * 20);
+            for (int i = 0; i < 8; i++) b[o++] = 128;
+        }
+        mh_write_file(p, b, o);
+        mh_video_opts vo;
+        memset(&vo, 0, sizeof vo);
+        vo.max_frames = 3;
+        vo.max_pixels = 4 * 4;
+        mh_video v;
+        memset(&v, 0, sizeof v);
+        const int rc = mh_video_load_ex(p, &vo, &v, err, sizeof err);
+        int ok = rc == 0 && v.n_frames == 3 && v.fps > 24.9 && v.fps < 25.1 &&
+                 v.times && v.times[0] == 0.0 && v.times[1] > 0.1 &&
+                 v.times[2] > v.times[1];
+        if (ok) {
+            /* frames 0, 4 and 9 are picked: brightness rises */
+            float a = v.frames[0].rgb[0], c = v.frames[2].rgb[0];
+            if (!(c > a)) ok = 0;
+        }
+        printf("  video sampling 10 -> 3 evenly, fps/times kept: %s\n",
+               ok ? "ok" : "FAIL");
+        if (!ok) { failures++; MH_ERR("  %s", err); }
+        mh_video_free(&v);
+        unlink(p);
+    }
+    return failures ? 1 : 0;
+}
+
 /* the tower and the prompt glue, on a projector of our own: no model file */
 static int selftest_vision(void)
 {
-    char mpath[256], tpath[256], ipath[256];
+    char mpath[256], tpath[256], ipath[256], ypath[256];
     snprintf(mpath, sizeof mpath, "/tmp/mh_selftest_%ld_mm.gguf", (long)getpid());
     snprintf(tpath, sizeof tpath, "/tmp/mh_selftest_%ld_txt.gguf", (long)getpid());
     snprintf(ipath, sizeof ipath, "/tmp/mh_selftest_%ld_img.ppm", (long)getpid());
+    snprintf(ypath, sizeof ypath, "/tmp/mh_selftest_%ld_vid.y4m", (long)getpid());
     char err[256] = { 0 };
     int failures = 0;
 
@@ -2087,10 +2259,244 @@ static int selftest_vision(void)
                         }
                 }
                 mh_vl_prompt_free(&q);
+                /* numbered asset references and malformed markers */
+                mh_media_list ml;
+                memset(&ml, 0, sizeof ml);
+                for (int k = 0; k < 2; k++) {
+                    ml.refs[ml.n].kind = MH_MEDIA_IMAGE;
+                    snprintf(ml.refs[ml.n].path, sizeof ml.refs[ml.n].path, "%s", ipath);
+                    ml.n++;
+                }
+                if (mh_vl_prompt_build_assets(&p, tok, "<image:2> and <image>", &ml, 0,
+                                              4, 0, &q, err, sizeof err) != 0) {
+                    MH_ERR("numbered image prompt: %s", err);
+                    failures++;
+                } else {
+                    int n_img = 0, second_vs = 0;
+                    for (int i = 0; i < q.n; i++) n_img += q.is_img[i] ? 1 : 0;
+                    for (int i = 66; i < q.n; i++)
+                        if (q.ids[i] == id_vs) { second_vs = 1; break; }
+                    const int ok2 = q.n_tokens == 128 && n_img == 128 &&
+                                    q.ids[0] == id_vs && q.ids[65] == id_ve &&
+                                    second_vs;
+                    printf("  prompt: numbered asset references (%d rows): %s\n",
+                           q.n_tokens, ok2 ? "ok" : "FAIL");
+                    if (!ok2) failures++;
+                    mh_vl_prompt_free(&q);
+                }
+                err[0] = 0;
+                if (mh_vl_prompt_build_assets(&p, tok, "<image:3>", &ml, 0, 4, 0,
+                                              &q, err, sizeof err) == 0) {
+                    MH_ERR("missing asset 3 was accepted");
+                    failures++;
+                    mh_vl_prompt_free(&q);
+                } else {
+                    printf("  prompt: missing asset is refused: ok\n");
+                }
+                err[0] = 0;
+                if (mh_vl_prompt_build_assets(&p, tok, "<audio:1>", &ml, 0, 4, 0,
+                                              &q, err, sizeof err) == 0) {
+                    MH_ERR("audio marker without audio tower was accepted");
+                    failures++;
+                    mh_vl_prompt_free(&q);
+                } else {
+                    printf("  prompt: missing kind is refused: ok\n");
+                }
+
+                /* video timing, segment markers, per-asset segments and errors */
+                {
+                    const int vw = 256, vh = 256, nvf = 4;
+                    const size_t ysz = (size_t)vw * (size_t)vh;
+                    const size_t csz = (size_t)(vw / 2) * (size_t)(vh / 2);
+                    const size_t fsz = ysz + 2 * csz;
+                    unsigned char *ybuf = malloc(fsz);
+                    FILE *yf = ybuf ? fopen(ypath, "wb") : NULL;
+                    int made = yf != NULL;
+                    if (made) {
+                        if (fputs("YUV4MPEG2 W256 H256 F10:1 Ip A0:0 C420jpeg\n", yf) < 0)
+                            made = 0;
+                        for (int f = 0; f < nvf && made; f++) {
+                            memset(ybuf, 64 + f * 32, ysz);
+                            memset(ybuf + ysz, 128, 2 * csz);
+                            if (fputs("FRAME\n", yf) < 0 || fwrite(ybuf, 1, fsz, yf) != fsz)
+                                made = 0;
+                        }
+                        if (fclose(yf) != 0) made = 0;
+                    }
+                    free(ybuf);
+                    mh_vision_out vv;
+                    memset(&vv, 0, sizeof vv);
+                    if (!made) {
+                        MH_ERR("cannot make the tiny test video");
+                        failures++;
+                    } else if (vision_encode_video_path(&p, ypath, 0, 4, &vv, err, sizeof err) != 0) {
+                        MH_ERR("video encode: %s", err);
+                        failures++;
+                    } else {
+                        const int okv = vv.n_slices == 2 && vv.n_slice_times == 2 &&
+                            vv.slice_tokens > 0 && vv.n_tokens == 2 * vv.slice_tokens &&
+                            vv.slice_t0 && vv.slice_t1 &&
+                            fabs(vv.slice_t0[0]) < 1e-9 && fabs(vv.slice_t1[0] - 0.2) < 1e-6 &&
+                            fabs(vv.slice_t0[1] - 0.2) < 1e-6 && fabs(vv.slice_t1[1] - 0.4) < 1e-6;
+                        printf("  video timing: %d slices of %d tokens, [%g,%g) [%g,%g): %s\n",
+                               vv.n_slices, vv.slice_tokens,
+                               vv.slice_t0 ? vv.slice_t0[0] : -1.0, vv.slice_t1 ? vv.slice_t1[0] : -1.0,
+                               vv.slice_t0 ? vv.slice_t0[1] : -1.0, vv.slice_t1 ? vv.slice_t1[1] : -1.0,
+                               okv ? "ok" : "FAIL");
+                        if (!okv) failures++;
+                        if (okv) {
+                            const int id_vid = tok_lookup(tok, "<|video|>");
+                            mh_media_list vml, iml, aml;
+                            memset(&vml, 0, sizeof vml);
+                            vml.refs[0].kind = MH_MEDIA_VIDEO;
+                            snprintf(vml.refs[0].path, sizeof vml.refs[0].path, "%s", ypath);
+                            vml.n = 1;
+                            memset(&iml, 0, sizeof iml);
+                            iml.refs[0].kind = MH_MEDIA_IMAGE;
+                            snprintf(iml.refs[0].path, sizeof iml.refs[0].path, "%s", ipath);
+                            iml.n = 1;
+                            memset(&aml, 0, sizeof aml);
+                            aml.refs[0].kind = MH_MEDIA_AUDIO;
+                            snprintf(aml.refs[0].path, sizeof aml.refs[0].path, "%s", ipath);
+                            aml.n = 1;
+                            mh_vl_prompt vq;
+                            memset(&vq, 0, sizeof vq);
+                            int okp = id_vid >= 0 &&
+                                mh_vl_prompt_build_assets(&p, tok, "<video>", &vml, 0, 4, 0,
+                                                          &vq, err, sizeof err) == 0 &&
+                                vq.n_tokens == vv.n_tokens && vq.n == vv.n_tokens + 2 &&
+                                vq.ids[0] == id_vs && vq.ids[vq.n - 1] == id_ve;
+                            if (okp)
+                                for (int k = 0; k < vq.n_tokens; k++)
+                                    if (vq.ids[1 + k] != id_vid || !vq.is_img[1 + k] ||
+                                        memcmp(vq.embd + (size_t)(1 + k) * (size_t)p.out_dim,
+                                               vv.embd + (size_t)k * (size_t)p.out_dim,
+                                               sizeof(float) * (size_t)p.out_dim) != 0) {
+                                        okp = 0;
+                                        break;
+                                    }
+                            printf("  prompt: full video (%d rows): %s\n", vv.n_tokens,
+                                   okp ? "ok" : "FAIL");
+                            if (!okp) failures++;
+                            mh_vl_prompt_free(&vq);
+
+                            memset(&vq, 0, sizeof vq);
+                            int oks = mh_vl_prompt_build_assets(&p, tok, "<video:1:0.25-0.35>",
+                                                                 &vml, 0, 4, 0, &vq, err,
+                                                                 sizeof err) == 0 &&
+                                vq.n_tokens == vv.slice_tokens &&
+                                vq.n == vv.slice_tokens + 2 && vq.ids[0] == id_vs &&
+                                vq.ids[1] == id_vid && vq.ids[vq.n - 1] == id_ve;
+                            if (oks)
+                                for (int k = 0; k < vq.n_tokens; k++)
+                                    if (memcmp(vq.embd + (size_t)(1 + k) * (size_t)p.out_dim,
+                                               vv.embd + (size_t)(vv.slice_tokens + k) * (size_t)p.out_dim,
+                                               sizeof(float) * (size_t)p.out_dim) != 0) {
+                                        oks = 0;
+                                        break;
+                                    }
+                            printf("  prompt: video segment 0.25-0.35 picks slice 2 (%d rows): %s\n",
+                                   vv.slice_tokens, oks ? "ok" : "FAIL");
+                            if (!oks) failures++;
+                            mh_vl_prompt_free(&vq);
+
+                            vml.refs[0].start = 0.25;
+                            vml.refs[0].end = 0.35;
+                            memset(&vq, 0, sizeof vq);
+                            int oka = mh_vl_prompt_build_assets(&p, tok, "<video>", &vml, 0, 4, 0,
+                                                                 &vq, err, sizeof err) == 0 &&
+                                vq.n_tokens == vv.slice_tokens &&
+                                vq.n == vv.slice_tokens + 2;
+                            if (oka)
+                                for (int k = 0; k < vq.n_tokens; k++)
+                                    if (memcmp(vq.embd + (size_t)(1 + k) * (size_t)p.out_dim,
+                                               vv.embd + (size_t)(vv.slice_tokens + k) * (size_t)p.out_dim,
+                                               sizeof(float) * (size_t)p.out_dim) != 0) {
+                                        oka = 0;
+                                        break;
+                                    }
+                            printf("  prompt: video asset segment 0.25-0.35 picks slice 2: %s\n",
+                                   oka ? "ok" : "FAIL");
+                            if (!oka) failures++;
+                            mh_vl_prompt_free(&vq);
+                            vml.refs[0].start = 0;
+                            vml.refs[0].end = 0;
+
+                            struct {
+                                const char *text;
+                                const mh_media_list *med;
+                                const char *want;
+                                const char *name;
+                            } cases[] = {
+                                { "<video:1:0.3-0.2>", &vml, "segment end must be after its start",
+                                  "video segment end before start" },
+                                { "<image:1:0-1>", &iml, "time segments are supported only on",
+                                  "image segment" },
+                                { "<video:1:5-6>", &vml, "selects no frames",
+                                  "video segment with no frames" },
+                                { "<video:1:0.1-0.2x>", &vml, "malformed media marker",
+                                  "malformed video segment" },
+                                { "<video:2>", &vml, "not attached", "missing video asset index" },
+                                { "<audio:1:2-1>", &aml,
+                                  "segment end must be after its start",
+                                  "audio segment end before start" },
+                            };
+                            for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+                                memset(&vq, 0, sizeof vq);
+                                err[0] = 0;
+                                int rc = mh_vl_prompt_build_assets(&p, tok, cases[ci].text,
+                                                                    cases[ci].med, 0, 4, 0,
+                                                                    &vq, err, sizeof err);
+                                int ok = rc != 0 && err[0] &&
+                                    strstr(err, cases[ci].want) != NULL;
+                                printf("  prompt: %s refused: %s\n", cases[ci].name,
+                                       ok ? "ok" : "FAIL");
+                                if (!ok) {
+                                    failures++;
+                                    if (err[0]) printf("    error: %s\n", err);
+                                }
+                                if (rc == 0) mh_vl_prompt_free(&vq);
+                            }
+                        }
+                        vision_free(&vv);
+                    }
+                    unlink(ypath);
+                }
             }
             if (tok) tok_free(tok);
             mh_model_free(&tm);
         }
+    }
+
+    /* speech decoder availability and argument checks */
+    {
+        mh_lfm3_gen *gen = (mh_lfm3_gen *)1;
+        err[0] = 0;
+        int rc = lfm3_gen_open(&p, 32, &gen, err, sizeof err);
+        int ok = !mmproj_has_lfm3_gen(&p) && rc != 0 && gen == NULL && err[0] &&
+                 strstr(err, "lfm3a_gen") != NULL;
+        printf("  speech: projector without lfm3a_gen is refused: %s\n",
+               ok ? "ok" : "FAIL");
+        if (!ok) failures++;
+        int codes12[12] = { 0 }, eos = 0;
+        float row4[4] = { 0 };
+        err[0] = 0;
+        ok = lfm3_gen_sample(NULL, row4, codes12, &eos, err, sizeof err) != 0 &&
+             lfm3_gen_feedback(NULL, codes12, row4, err, sizeof err) != 0 &&
+             lfm3_gen_decode(NULL, codes12, err, sizeof err) != 0 &&
+             lfm3_gen_flush(NULL, err, sizeof err) != 0;
+        int pn = -1;
+        const float *ppcm = lfm3_gen_pcm(NULL, &pn);
+        ok = ok && ppcm == NULL && pn == 0 && lfm3_gen_rate(NULL) == 24000;
+        printf("  speech: null generator arguments are refused: %s\n",
+               ok ? "ok" : "FAIL");
+        if (!ok) failures++;
+        err[0] = 0;
+        rc = session_speak(NULL, "hi", "female", "en", "/tmp/mh_speech_test.wav",
+                           1, 0.4f, 1, err, sizeof err);
+        ok = rc != 0 && err[0] && strstr(err, "speech needs") != NULL;
+        printf("  speech: missing session is refused: %s\n", ok ? "ok" : "FAIL");
+        if (!ok) failures++;
     }
 
     vision_free(&vo);
@@ -2099,6 +2505,7 @@ static int selftest_vision(void)
     unlink(mpath);
     unlink(tpath);
     unlink(ipath);
+    unlink(ypath);
     return failures ? 1 : 0;
 }
 
@@ -2380,6 +2787,7 @@ int run_selftest_model(void)
     failures += selftest_model_style(2026, 2);
     failures += selftest_png_chunks();
     failures += selftest_media();
+    failures += selftest_media_hardening();
     failures += selftest_vision();
     g_int8_act = user_i8;
     return failures;

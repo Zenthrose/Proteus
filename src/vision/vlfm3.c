@@ -437,6 +437,329 @@ done:
     return out->embd ? 0 : -1;
 }
 
+int vision_lfm3_encode_many(mh_mmproj *p, const mh_image *const *img0,
+                            const mh_image *const *img1, int n_slices,
+                            mh_vision_out *out, char *err, size_t errcap)
+{
+    memset(out, 0, sizeof *out);
+    if (!p || !p->open) {
+        snprintf(err, errcap, "no usable vision tower");
+        return -1;
+    }
+    if (!img0 || !img1 || n_slices <= 0) {
+        snprintf(err, errcap, "the video has no slices");
+        return -1;
+    }
+    for (int g = 0; g < n_slices; g++) {
+        if (!img0[g] || !img0[g]->rgb || !img1[g] || !img1[g]->rgb ||
+            img0[g]->w <= 0 || img0[g]->h <= 0 ||
+            (g > 0 && (img0[g]->w != img0[0]->w || img0[g]->h != img0[0]->h)) ||
+            img1[g]->w != img0[0]->w || img1[g]->h != img0[0]->h) {
+            snprintf(err, errcap, "the video slices do not have the same size");
+            return -1;
+        }
+    }
+
+    const int C = p->n_embd, FF = p->n_ff, P = p->patch, merge = p->merge;
+    const int NH = p->n_head, NKV = p->n_head_kv, HD = p->hd;
+    const int group = NH / NKV;
+    if (P <= 0 || merge <= 0) {
+        snprintf(err, errcap, "the projector has a bad patch or merge size");
+        return -1;
+    }
+    const int tw = img0[0]->w, th = img0[0]->h;
+    if (tw % P || th % P) {
+        snprintf(err, errcap, "the video frames are not a multiple of the patch size");
+        return -1;
+    }
+    const int gw = tw / P, gh = th / P;
+    const int n = gw * gh;
+    if (n <= 0 || n > LFM3V_MAX_PATCHES) {
+        snprintf(err, errcap, "a frame of %dx%d makes %d patches, over the %d limit",
+                 tw, th, n, LFM3V_MAX_PATCHES);
+        return -1;
+    }
+    if (gh % merge || gw % merge) {
+        snprintf(err, errcap, "the patch grid %dx%d does not divide by the merge of %d",
+                 gw, gh, merge);
+        return -1;
+    }
+    const int mw = gw / merge, mh = gh / merge, m = mw * mh;
+    const size_t total_n = (size_t)n * (size_t)n_slices;
+    const size_t total_m = (size_t)m * (size_t)n_slices;
+    if (total_n > (size_t)2147483647 || total_m > (size_t)2147483647) {
+        snprintf(err, errcap, "too many video tokens for one tower call");
+        return -1;
+    }
+    const size_t max_tok = total_n > total_m ? total_n : total_m;
+
+    float *x    = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *hn   = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *bc   = mh_alloc(sizeof(float) * total_n * (size_t)3 * (size_t)C);
+    float *cy   = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *q    = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *k    = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *vv   = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *ao   = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *gate = mh_alloc(sizeof(float) * total_n * (size_t)FF);
+    float *up   = mh_alloc(sizeof(float) * total_n * (size_t)FF);
+    float *act  = mh_alloc(sizeof(float) * total_n * (size_t)FF);
+    float *mg   = mh_alloc(sizeof(float) * total_m * (size_t)p->merge_dim);
+    float *res  = mh_alloc(sizeof(float) * total_m * (size_t)p->out_dim);
+    float *we0  = mh_alloc(sizeof(float) * (size_t)C * 3 * (size_t)P * (size_t)P);
+    float *we1  = mh_alloc(sizeof(float) * (size_t)C * 3 * (size_t)P * (size_t)P);
+    float *tmp  = mh_alloc(sizeof(float) * (size_t)C);
+    float *lnw  = mh_alloc(sizeof(float) * (size_t)C);
+    float *lnb  = mh_alloc(sizeof(float) * (size_t)C);
+    float *qnw  = mh_alloc(sizeof(float) * (size_t)HD);
+    float *knw  = mh_alloc(sizeof(float) * (size_t)HD);
+    float *bias = mh_alloc(sizeof(float) * (size_t)(p->merge_dim > FF ? p->merge_dim : FF));
+    float **xs  = mh_alloc(sizeof(float *) * max_tok);
+    float **ys  = mh_alloc(sizeof(float *) * max_tok);
+    if (!x || !hn || !bc || !cy || !q || !k || !vv || !ao || !gate || !up || !act ||
+        !mg || !res || !we0 || !we1 || !tmp || !lnw || !lnb || !qnw || !knw || !bias ||
+        !xs || !ys) {
+        snprintf(err, errcap, "out of memory for a %dx%d video batch (%d slices)",
+                 tw, th, n_slices);
+        goto fail;
+    }
+    const double t0 = mh_now();
+
+    /* the patchifier, one temporal pair per slice */
+    if (ws_load_full(&p->ws, g_be, &p->g.tensors[p->idx_patch0], we0) != 0) {
+        snprintf(err, errcap, "cannot read the patch embedding");
+        goto fail;
+    }
+    if (p->idx_patch1 >= 0 &&
+        ws_load_full(&p->ws, g_be, &p->g.tensors[p->idx_patch1], we1) != 0) {
+        snprintf(err, errcap, "cannot read the second patch embedding");
+        goto fail;
+    }
+    const size_t pv = (size_t)3 * (size_t)P * (size_t)P;
+    float patch[3 * 64 * 64];
+    if (pv > sizeof patch / sizeof patch[0]) {
+        snprintf(err, errcap, "patch %d is too large", P);
+        goto fail;
+    }
+    for (int g = 0; g < n_slices; g++) {
+        const mh_image *src = img0[g], *src1 = img1[g];
+        for (int py = 0; py < gh; py++) {
+            for (int px = 0; px < gw; px++) {
+                size_t kk = 0;
+                for (int c = 0; c < 3; c++)
+                    for (int ky = 0; ky < P; ky++)
+                        for (int kx = 0; kx < P; kx++) {
+                            const int y = py * P + ky, xx = px * P + kx;
+                            const float u = src->rgb[((size_t)y * (size_t)src->w + (size_t)xx) * 3 + (size_t)c];
+                            patch[kk++] = (u - p->mean[c]) / p->std[c];
+                        }
+                const size_t at = (size_t)g * (size_t)n + (size_t)py * (size_t)gw + (size_t)px;
+                float *dst = x + at * (size_t)C;
+                g_be->matvec_f32(dst, we0, patch, C, (int)pv);
+                if (p->idx_patch1 >= 0) {
+                    size_t kk2 = 0;
+                    for (int c = 0; c < 3; c++)
+                        for (int ky = 0; ky < P; ky++)
+                            for (int kx = 0; kx < P; kx++) {
+                                const int y = py * P + ky, xx = px * P + kx;
+                                const float u = src1->rgb[((size_t)y * (size_t)src1->w + (size_t)xx) * 3 + (size_t)c];
+                                patch[kk2++] = (u - p->mean[c]) / p->std[c];
+                            }
+                    g_be->matvec_f32(tmp, we1, patch, C, (int)pv);
+                    for (int j = 0; j < C; j++) dst[j] += tmp[j];
+                }
+            }
+        }
+    }
+
+    if (read_vec(p, p->idx_emb_norm, lnw) != 0) {
+        snprintf(err, errcap, "cannot read the embedding norm");
+        goto fail;
+    }
+    for (size_t i = 0; i < total_n; i++)
+        rmsn(x + i * (size_t)C, x + i * (size_t)C, lnw, C, p->eps);
+
+    for (int l = 0; l < p->n_layer; l++) {
+        if (read_vec(p, p->idx_ln1[l], lnw) != 0 ||
+            read_vec(p, p->idx_ln2[l], lnb) != 0) {
+            snprintf(err, errcap, "cannot read the norms of layer %d", l);
+            goto fail;
+        }
+        for (size_t i = 0; i < total_n; i++)
+            rmsn(hn + i * (size_t)C, x + i * (size_t)C, lnw, C, p->eps);
+
+        if (p->idx_conv_in[l] >= 0) {
+            if (mmv(p, p->idx_conv_in[l], hn, C, bc, 3 * C, (int)total_n, xs, ys) != 0) {
+                snprintf(err, errcap, "cannot run the conv input projection of layer %d", l);
+                goto fail;
+            }
+            if (ws_load_full(&p->ws, g_be, &p->g.tensors[p->idx_conv_sp[l]], we1) != 0) {
+                snprintf(err, errcap, "cannot read the 3x3 convolution of layer %d", l);
+                goto fail;
+            }
+            for (int g = 0; g < n_slices; g++) {
+                const size_t base = (size_t)g * (size_t)n;
+                for (int py = 0; py < gh; py++) {
+                    for (int px = 0; px < gw; px++) {
+                        const int i = py * gw + px;
+                        const float *pi = bc + (base + (size_t)i) * (size_t)3 * (size_t)C;
+                        for (int c = 0; c < C; c++) {
+                            double acc = 0.0;
+                            for (int ky = -1; ky <= 1; ky++) {
+                                const int yy = py + ky;
+                                if (yy < 0 || yy >= gh) continue;
+                                for (int kx = -1; kx <= 1; kx++) {
+                                    const int xx = px + kx;
+                                    if (xx < 0 || xx >= gw) continue;
+                                    const int j = yy * gw + xx;
+                                    const float gv = bc[(base + (size_t)j) * (size_t)3 * (size_t)C + (size_t)c] *
+                                                     bc[(base + (size_t)j) * (size_t)3 * (size_t)C + (size_t)2 * (size_t)C + (size_t)c];
+                                    acc += (double)we1[(size_t)c * 9 + (size_t)(ky + 1) * 3 + (size_t)(kx + 1)] * gv;
+                                }
+                            }
+                            cy[(base + (size_t)i) * (size_t)C + (size_t)c] = pi[C + c] * (float)acc;
+                        }
+                    }
+                }
+            }
+            if (mmv(p, p->idx_conv_out[l], cy, C, hn, C, (int)total_n, xs, ys) != 0) {
+                snprintf(err, errcap, "cannot run the conv output projection of layer %d", l);
+                goto fail;
+            }
+        } else {
+            if (mmv(p, p->idx_q[l], hn, C, q, C, (int)total_n, xs, ys) != 0 ||
+                mmv(p, p->idx_k[l], hn, C, k, C, (int)total_n, xs, ys) != 0 ||
+                mmv(p, p->idx_v[l], hn, C, vv, C, (int)total_n, xs, ys) != 0) {
+                snprintf(err, errcap, "cannot run the attention projections of layer %d", l);
+                goto fail;
+            }
+            if (read_vec(p, p->idx_qn[l], qnw) != 0 || read_vec(p, p->idx_kn[l], knw) != 0) {
+                snprintf(err, errcap, "cannot read the qk norms of layer %d", l);
+                goto fail;
+            }
+            for (int g = 0; g < n_slices; g++) {
+                const size_t base = (size_t)g * (size_t)n;
+                for (int i = 0; i < n; i++) {
+                    const int py = i / gw, px = i % gw;
+                    const size_t row = (base + (size_t)i) * (size_t)C;
+                    for (int h = 0; h < NH; h++)
+                        rmsn(q + row + (size_t)h * (size_t)HD,
+                             q + row + (size_t)h * (size_t)HD, qnw, HD, p->eps);
+                    for (int h = 0; h < NKV; h++)
+                        rmsn(k + row + (size_t)h * (size_t)HD,
+                             k + row + (size_t)h * (size_t)HD, knw, HD, p->eps);
+                    rope2d(q + row, NH, HD, py, px);
+                    rope2d(k + row, NKV, HD, py, px);
+                }
+                vjob j = { p, q + base * (size_t)C, k + base * (size_t)C,
+                          vv + base * (size_t)C, ao + base * (size_t)C,
+                          n, NH, NKV, HD, group, C };
+                ws_pool_map(&p->ws, att_one, &j, n);
+            }
+            if (mmv(p, p->idx_out[l], ao, C, hn, C, (int)total_n, xs, ys) != 0) {
+                snprintf(err, errcap, "cannot run the attention output of layer %d", l);
+                goto fail;
+            }
+        }
+        for (size_t i = 0; i < total_n; i++)
+            for (int c = 0; c < C; c++)
+                x[i * (size_t)C + (size_t)c] += hn[i * (size_t)C + (size_t)c];
+
+        for (size_t i = 0; i < total_n; i++)
+            rmsn(hn + i * (size_t)C, x + i * (size_t)C, lnb, C, p->eps);
+        if (mmv(p, p->idx_gate[l], hn, C, gate, FF, (int)total_n, xs, ys) != 0 ||
+            mmv(p, p->idx_up[l], hn, C, up, FF, (int)total_n, xs, ys) != 0) {
+            snprintf(err, errcap, "cannot run the feed forward of layer %d", l);
+            goto fail;
+        }
+        for (size_t i = 0; i < total_n; i++)
+            g_be->silu_mul(act + i * (size_t)FF, gate + i * (size_t)FF,
+                           up + i * (size_t)FF, FF);
+        if (mmv(p, p->idx_down[l], act, FF, hn, C, (int)total_n, xs, ys) != 0) {
+            snprintf(err, errcap, "cannot run the feed forward down projection of layer %d", l);
+            goto fail;
+        }
+        for (size_t i = 0; i < total_n; i++)
+            for (int c = 0; c < C; c++)
+                x[i * (size_t)C + (size_t)c] += hn[i * (size_t)C + (size_t)c];
+    }
+
+    /* the projector: one norm and merge for each slice, then batched matvecs */
+    if (read_vec(p, p->idx_mm_in_n, lnw) != 0 || read_vec(p, p->idx_mm_in_nb, lnb) != 0) {
+        snprintf(err, errcap, "cannot read the projector norm");
+        goto fail;
+    }
+    const float peps = 1e-6f;
+    for (int g = 0; g < n_slices; g++) {
+        const size_t base = (size_t)g * (size_t)n;
+        const size_t mbase = (size_t)g * (size_t)m;
+        for (int ty = 0; ty < mh; ty++) {
+            for (int tx = 0; tx < mw; tx++) {
+                float *o = mg + (mbase + (size_t)ty * (size_t)mw + (size_t)tx) * (size_t)p->merge_dim;
+                for (int dy = 0; dy < merge; dy++) {
+                    for (int dx = 0; dx < merge; dx++) {
+                        const int y = ty * merge + dy, xx = tx * merge + dx;
+                        const int i = y * gw + xx;
+                        ln1(o + (size_t)(dy * merge + dx) * (size_t)C,
+                            x + (base + (size_t)i) * (size_t)C, lnw, lnb, C, peps);
+                    }
+                }
+            }
+        }
+    }
+    if (mmv(p, p->idx_mm0, mg, p->merge_dim, act, p->merge_dim, (int)total_m, xs, ys) != 0) {
+        snprintf(err, errcap, "cannot run the projector");
+        goto fail;
+    }
+    if (read_vec(p, p->idx_mm0_b, bias) != 0) {
+        snprintf(err, errcap, "cannot read the projector bias");
+        goto fail;
+    }
+    for (size_t i = 0; i < total_m; i++) {
+        float *r = act + i * (size_t)p->merge_dim;
+        for (int c = 0; c < p->merge_dim; c++) r[c] = gelu_erf1(r[c] + bias[c]);
+    }
+    if (mmv(p, p->idx_mm2, act, p->merge_dim, res, p->out_dim, (int)total_m, xs, ys) != 0) {
+        snprintf(err, errcap, "cannot run the last projector matvec");
+        goto fail;
+    }
+    if (read_vec(p, p->idx_mm2_b, bias) != 0) {
+        snprintf(err, errcap, "cannot read the last projector bias");
+        goto fail;
+    }
+    for (size_t i = 0; i < total_m; i++)
+        for (int c = 0; c < p->out_dim; c++)
+            res[i * (size_t)p->out_dim + (size_t)c] += bias[c];
+
+    out->n_tokens = (int)total_m;
+    out->n_embd = p->out_dim;
+    out->grid_w = mw;
+    out->grid_h = mh;
+    out->n_patches = (int)total_n;
+    out->embd = res;
+    out->n_slices = n_slices;
+    out->slice_tokens = m;
+    out->slice_grid_w = mw;
+    out->slice_grid_h = mh;
+    out->n_deep = 0;
+    out->seconds = mh_now() - t0;
+    res = NULL;
+    goto done;
+
+fail:
+    free(res);
+    res = NULL;
+done:
+    free(x); free(hn); free(bc); free(cy); free(q); free(k); free(vv); free(ao);
+    free(gate); free(up); free(act); free(mg); free(res); free(we0); free(we1);
+    free(tmp); free(lnw); free(lnb); free(qnw); free(knw); free(bias); free(xs); free(ys);
+    if (!out->embd) {
+        vision_free(out);
+        return -1;
+    }
+    return 0;
+}
+
 int vision_lfm3_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
                        mh_vision_out *out, char *err, size_t errcap)
 {

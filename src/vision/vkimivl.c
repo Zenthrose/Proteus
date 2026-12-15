@@ -431,3 +431,373 @@ fail:
     vision_free(out);
     return -1;
 }
+
+int vision_kimivl_encode_many(mh_mmproj *p, const mh_image *const *imgs,
+                               int n_slices, mh_vision_out *out,
+                               char *err, size_t errcap)
+{
+    memset(out, 0, sizeof *out);
+    if (!p || !imgs || n_slices <= 0 || !imgs[0] || !imgs[0]->rgb ||
+        imgs[0]->w <= 0 || imgs[0]->h <= 0) {
+        snprintf(err, errcap, "the image is empty");
+        return -1;
+    }
+
+    const int C = p->n_embd, FF = p->n_ff, P = p->patch, HD = p->hd, NH = p->n_head;
+    const int merge = p->merge > 0 ? p->merge : 2;
+    const int tw = imgs[0]->w, th = imgs[0]->h;
+    for (int g = 1; g < n_slices; g++) {
+        if (!imgs[g] || !imgs[g]->rgb || imgs[g]->w != tw || imgs[g]->h != th) {
+            snprintf(err, errcap, "the tower slices do not have the same size");
+            return -1;
+        }
+    }
+    const int gw = tw / P, gh = th / P;
+    const int n = gw * gh;
+    if (n <= 0 || n > VK_MAX_PATCHES) {
+        snprintf(err, errcap, "an image of %dx%d makes %d patches, over the %d limit; "
+                              "lower --max-pixels", tw, th, n, VK_MAX_PATCHES);
+        return -1;
+    }
+    if (gh % merge || gw % merge) {
+        snprintf(err, errcap, "the patch grid %dx%d does not divide by %d", gw, gh, merge);
+        return -1;
+    }
+    const int out_w = gw / merge, out_h = gh / merge;
+    const int m = out_w * out_h, mrow = C * merge * merge;
+    const size_t total_n = (size_t)n_slices * (size_t)n;
+    const size_t total_m = (size_t)n_slices * (size_t)m;
+    if (total_n > ((size_t)1 << 30) || total_m > ((size_t)1 << 30)) {
+        snprintf(err, errcap, "too many rows for the image tower");
+        return -1;
+    }
+
+    int ok = 1;
+    float *x    = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *hn   = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *q    = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *k    = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *vv   = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *ao   = mh_alloc(sizeof(float) * total_n * (size_t)C);
+    float *up   = mh_alloc(sizeof(float) * total_n * (size_t)FF);
+    float *sc   = mh_alloc(sizeof(float) * (size_t)n);
+    float *mg   = mh_alloc(sizeof(float) * total_m * (size_t)mrow);
+    float *mg2  = mh_alloc(sizeof(float) * total_m * (size_t)mrow);
+    float *res  = mh_alloc(sizeof(float) * total_m * (size_t)p->out_dim);
+    float *pos  = mh_alloc(sizeof(float) * (size_t)p->pos_rows * (size_t)C);
+    float *weff = mh_alloc(sizeof(float) * (size_t)C * 3 * (size_t)P * (size_t)P);
+    float *pw   = mh_alloc(sizeof(float) * (size_t)C);
+    float *pb   = mh_alloc(sizeof(float) * (size_t)C);
+    float *w2   = mh_alloc(sizeof(float) * (size_t)C);
+    const size_t bwide = (size_t)(mrow > FF ? mrow : FF) + (size_t)C;
+    float *b2   = mh_alloc(sizeof(float) * bwide);
+    float **xs  = mh_alloc(sizeof(float *) * total_n);
+    float **ys  = mh_alloc(sizeof(float *) * total_n);
+    if (!x || !hn || !q || !k || !vv || !ao || !up || !sc || !mg || !mg2 || !res ||
+        !pos || !weff || !pw || !pb || !w2 || !b2 || !xs || !ys)
+        ok = 0;
+    if (!ok) {
+        snprintf(err, errcap, "out of memory for a %dx%d image (%d patches)", tw, th, n);
+        goto fail;
+    }
+    const double t0 = mh_now();
+
+    if (ws_load_full(&p->ws, g_be, &p->g.tensors[p->idx_patch0], weff) != 0) {
+        snprintf(err, errcap, "cannot read the patch embedding");
+        goto fail;
+    }
+    if (read_vec_row(p, p->idx_patch_b, pb) != 0) {
+        snprintf(err, errcap, "cannot read the patch embedding bias");
+        goto fail;
+    }
+    const size_t pv = (size_t)3 * (size_t)P * (size_t)P;
+    float patch[3 * 64 * 64];
+    if (pv > sizeof patch / sizeof patch[0]) {
+        snprintf(err, errcap, "patch %d is too large", P);
+        goto fail;
+    }
+    for (int g = 0; g < n_slices; g++) {
+        const mh_image *src = imgs[g];
+        const size_t base = (size_t)g * (size_t)n;
+        for (int py = 0; py < gh; py++) {
+            for (int px = 0; px < gw; px++) {
+                size_t kk = 0;
+                for (int c = 0; c < 3; c++)
+                    for (int ky = 0; ky < P; ky++)
+                        for (int kx = 0; kx < P; kx++) {
+                            const int y = py * P + ky, xx = px * P + kx;
+                            const float u = src->rgb[((size_t)y * (size_t)src->w + (size_t)xx) * 3 + (size_t)c];
+                            patch[kk++] = (u - p->mean[c]) / p->std[c];
+                        }
+                float *dst = x + (base + (size_t)(py * gw + px)) * (size_t)C;
+                g_be->matvec_f32(dst, weff, patch, C, (int)pv);
+                for (int j = 0; j < C; j++) dst[j] += pb[j];
+            }
+        }
+    }
+
+    if (ws_load_full(&p->ws, g_be, &p->g.tensors[p->idx_pos], pos) != 0) {
+        snprintf(err, errcap, "cannot read the position grid");
+        goto fail;
+    }
+    {
+        const int side = p->pos_side;
+        for (int py = 0; py < gh; py++) {
+            const double fy = ((double)py + 0.5) * (double)side / (double)gh - 0.5;
+            int y0 = (int)floor(fy);
+            if (y0 < 0) y0 = 0;
+            if (y0 > side - 1) y0 = side - 1;
+            const int y1 = y0 + 1 < side ? y0 + 1 : y0;
+            const float wy = (float)(fy - (double)y0);
+            for (int px = 0; px < gw; px++) {
+                const double fx = ((double)px + 0.5) * (double)side / (double)gw - 0.5;
+                int x0 = (int)floor(fx);
+                if (x0 < 0) x0 = 0;
+                if (x0 > side - 1) x0 = side - 1;
+                const int x1 = x0 + 1 < side ? x0 + 1 : x0;
+                const float wx = (float)(fx - (double)x0);
+                const float *r00 = pos + ((size_t)y0 * (size_t)side + (size_t)x0) * C;
+                const float *r01 = pos + ((size_t)y0 * (size_t)side + (size_t)x1) * C;
+                const float *r10 = pos + ((size_t)y1 * (size_t)side + (size_t)x0) * C;
+                const float *r11 = pos + ((size_t)y1 * (size_t)side + (size_t)x1) * C;
+                for (int g = 0; g < n_slices; g++) {
+                    float *dst = x + ((size_t)g * (size_t)n + (size_t)(py * gw + px)) * (size_t)C;
+                    for (int j = 0; j < C; j++) {
+                        const float a = r00[j] + (r01[j] - r00[j]) * wx;
+                        const float b = r10[j] + (r11[j] - r10[j]) * wx;
+                        dst[j] += a + (b - a) * wy;
+                    }
+                }
+            }
+        }
+    }
+
+    trace_dump("x0", x, total_n * (size_t)C);
+    for (int l = 0; l < p->n_layer; l++) {
+        if (read_vec_row(p, p->idx_ln1[l], pw) != 0 || read_vec_row(p, p->idx_ln1_b[l], pb) != 0) {
+            snprintf(err, errcap, "cannot read the attention norm of layer %d", l);
+            goto fail;
+        }
+        for (size_t i = 0; i < total_n; i++)
+            ln(hn + i * (size_t)C, x + i * (size_t)C, pw, pb, C, p->eps);
+
+        for (int w = 0; w < 3; w++) {
+            const int idx = w == 0 ? p->idx_q[l] : w == 1 ? p->idx_k[l] : p->idx_v[l];
+            const int bidx = w == 0 ? p->idx_q_b[l] : w == 1 ? p->idx_k_b[l] : p->idx_v_b[l];
+            float *dst = w == 0 ? q : w == 1 ? k : vv;
+            if (read_vec_row(p, bidx, b2) != 0) {
+                snprintf(err, errcap, "cannot read a qkv bias of layer %d", l);
+                goto fail;
+            }
+            if (mv(p, idx, hn, C, dst, C, (int)total_n, xs, ys) != 0) {
+                snprintf(err, errcap, "cannot run the qkv projection of layer %d", l);
+                goto fail;
+            }
+            for (size_t i = 0; i < total_n; i++)
+                for (int j = 0; j < C; j++) dst[i * (size_t)C + (size_t)j] += b2[j];
+        }
+
+        if (l == 0) {
+            trace_dump("h0", hn, total_n * (size_t)C);
+            trace_dump("qraw0", q, total_n * (size_t)C);
+        }
+        for (int g = 0; g < n_slices; g++) {
+            const size_t base = (size_t)g * (size_t)n;
+            for (int i = 0; i < n; i++) {
+                const int py = i / gw, px = i % gw;
+                for (int h = 0; h < NH; h++) {
+                    float *qp = q + (base + (size_t)i) * (size_t)C + (size_t)h * (size_t)HD;
+                    float *kp = k + (base + (size_t)i) * (size_t)C + (size_t)h * (size_t)HD;
+                    for (int half = 0; half < 2; half++) {
+                        const int hbase = half * (HD / 2);
+                        const double posi = (double)(half == 0 ? px : py);
+                        for (int i2 = 0; i2 < HD / 4; i2++) {
+                            const double f = pow(VK_THETA, -2.0 * (double)i2 / (double)(HD / 2));
+                            const double a = posi * f;
+                            const float c = (float)cos(a), s = (float)sin(a);
+                            const int j2 = hbase + 2 * i2;
+                            float a0 = qp[j2], a1 = qp[j2 + 1];
+                            qp[j2] = a0 * c - a1 * s;
+                            qp[j2 + 1] = a0 * s + a1 * c;
+                            a0 = kp[j2]; a1 = kp[j2 + 1];
+                            kp[j2] = a0 * c - a1 * s;
+                            kp[j2 + 1] = a0 * s + a1 * c;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (l == 0) {
+            trace_dump("q0", q, total_n * (size_t)C);
+            trace_dump("k0", k, total_n * (size_t)C);
+        }
+        {
+            const float scale = 1.0f / sqrtf((float)HD);
+            for (int h = 0; h < NH; h++) {
+                const size_t ho = (size_t)h * (size_t)HD;
+                for (int g = 0; g < n_slices; g++) {
+                    const size_t base = (size_t)g * (size_t)n;
+                    for (int i = 0; i < n; i++) {
+                        const float *qi = q + (base + (size_t)i) * (size_t)C + ho;
+                        float maxs = -FLT_MAX;
+                        for (int j = 0; j < n; j++) {
+                            sc[j] = g_be->dot_f32(qi, k + (base + (size_t)j) * (size_t)C + ho, HD) * scale;
+                            if (sc[j] > maxs) maxs = sc[j];
+                        }
+                        double sum = 0.0;
+                        for (int j = 0; j < n; j++) {
+                            sc[j] = (float)exp((double)(sc[j] - maxs));
+                            sum += (double)sc[j];
+                        }
+                        const float inv = (float)(1.0 / sum);
+                        float *dst = ao + (base + (size_t)i) * (size_t)C + ho;
+                        memset(dst, 0, sizeof(float) * (size_t)HD);
+                        for (int j = 0; j < n; j++) {
+                            const float w = sc[j] * inv;
+                            g_be->vec_scale_add(dst, vv + (base + (size_t)j) * (size_t)C + ho, w, HD);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (l == 0) trace_dump("ao0", ao, total_n * (size_t)C);
+        if (read_vec_row(p, p->idx_out_b[l], b2) != 0) {
+            snprintf(err, errcap, "cannot read the attention bias of layer %d", l);
+            goto fail;
+        }
+        if (mv(p, p->idx_out[l], ao, C, hn, C, (int)total_n, xs, ys) != 0) {
+            snprintf(err, errcap, "cannot run the attention projection of layer %d", l);
+            goto fail;
+        }
+        for (size_t i = 0; i < total_n; i++)
+            for (int j = 0; j < C; j++) {
+                float *r = x + i * (size_t)C;
+                r[j] += hn[i * (size_t)C + (size_t)j] + b2[j];
+            }
+
+        if (l == 0) trace_dump("attn0", x, total_n * (size_t)C);
+        if (read_vec_row(p, p->idx_ln2[l], pw) != 0 || read_vec_row(p, p->idx_ln2_b[l], pb) != 0) {
+            snprintf(err, errcap, "cannot read the ffn norm of layer %d", l);
+            goto fail;
+        }
+        for (size_t i = 0; i < total_n; i++)
+            ln(hn + i * (size_t)C, x + i * (size_t)C, pw, pb, C, p->eps);
+        if (read_vec_row(p, p->idx_up_b[l], b2) != 0) {
+            snprintf(err, errcap, "cannot read the ffn bias of layer %d", l);
+            goto fail;
+        }
+        if (mv(p, p->idx_up[l], hn, C, up, FF, (int)total_n, xs, ys) != 0) {
+            snprintf(err, errcap, "cannot run the ffn up projection of layer %d", l);
+            goto fail;
+        }
+        for (size_t i = 0; i < total_n; i++)
+            for (int j = 0; j < FF; j++)
+                up[i * (size_t)FF + (size_t)j] = gelu_tanh1(up[i * (size_t)FF + (size_t)j] + b2[j]);
+        if (l == 0) trace_dump("ff0", up, total_n * (size_t)FF);
+        if (read_vec_row(p, p->idx_down_b[l], w2) != 0) {
+            snprintf(err, errcap, "cannot read the ffn down bias of layer %d", l);
+            goto fail;
+        }
+        if (mv(p, p->idx_down[l], up, FF, hn, C, (int)total_n, xs, ys) != 0) {
+            snprintf(err, errcap, "cannot run the ffn down projection of layer %d", l);
+            goto fail;
+        }
+        for (size_t i = 0; i < total_n; i++)
+            for (int j = 0; j < C; j++) x[i * (size_t)C + (size_t)j] += hn[i * (size_t)C + (size_t)j] + w2[j];
+        char tag[32];
+        snprintf(tag, sizeof tag, "layer%02d", l);
+        trace_dump(tag, x, total_n * (size_t)C);
+    }
+
+    if (read_vec_row(p, p->idx_post_ln, pw) != 0 || read_vec_row(p, p->idx_post_ln_b, pb) != 0) {
+        snprintf(err, errcap, "cannot read the final norm");
+        goto fail;
+    }
+    for (size_t i = 0; i < total_n; i++)
+        ln(hn + i * (size_t)C, x + i * (size_t)C, pw, pb, C, p->eps);
+    trace_dump("postln", hn, total_n * (size_t)C);
+
+    for (int g = 0; g < n_slices; g++) {
+        const size_t base_n = (size_t)g * (size_t)n;
+        const size_t base_m = (size_t)g * (size_t)m;
+        for (int oy = 0; oy < out_h; oy++)
+            for (int ox = 0; ox < out_w; ox++) {
+                float *dst = mg + (base_m + (size_t)(oy * out_w + ox)) * (size_t)mrow;
+                for (int dy = 0; dy < merge; dy++)
+                    for (int dx = 0; dx < merge; dx++) {
+                        const size_t at = base_n + (size_t)(oy * merge + dy) * (size_t)gw +
+                                          (size_t)(ox * merge + dx);
+                        memcpy(dst + (size_t)(dy * merge + dx) * (size_t)C,
+                               hn + at * (size_t)C, sizeof(float) * (size_t)C);
+                    }
+            }
+    }
+    trace_dump("merged", mg, total_m * (size_t)mrow);
+    if (read_vec_row(p, p->idx_mm_in_n, pw) != 0 || read_vec_row(p, p->idx_mm_in_nb, pb) != 0) {
+        snprintf(err, errcap, "cannot read the projector norm");
+        goto fail;
+    }
+    for (size_t i = 0; i < total_m; i++)
+        for (int c = 0; c < merge * merge; c++) {
+            float *row = mg + i * (size_t)mrow + (size_t)c * (size_t)C;
+            for (int j = 0; j < C; j++) w2[j] = row[j];
+            ln(row, w2, pw, pb, C, p->eps);
+        }
+    if (read_vec_row(p, p->idx_mm1_b, b2) != 0) {
+        snprintf(err, errcap, "cannot read the projector bias");
+        goto fail;
+    }
+    if (mv(p, p->idx_mm1, mg, mrow, mg2, mrow, (int)total_m, xs, ys) != 0) {
+        snprintf(err, errcap, "cannot run the first projector matvec");
+        goto fail;
+    }
+    for (size_t i = 0; i < total_m; i++)
+        for (int j = 0; j < mrow; j++)
+            mg[i * (size_t)mrow + (size_t)j] = gelu_tanh1(mg2[i * (size_t)mrow + (size_t)j] + b2[j]);
+    if (read_vec_row(p, p->idx_mm2_b, b2) != 0) {
+        snprintf(err, errcap, "cannot read the last projector bias");
+        goto fail;
+    }
+    if (mv(p, p->idx_mm2, mg, mrow, res, p->out_dim, (int)total_m, xs, ys) != 0) {
+        snprintf(err, errcap, "cannot run the last projector matvec");
+        goto fail;
+    }
+    for (size_t i = 0; i < total_m; i++)
+        for (int j = 0; j < p->out_dim; j++)
+            res[i * (size_t)p->out_dim + (size_t)j] += b2[j];
+
+    trace_dump("rows", res, total_m * (size_t)p->out_dim);
+    out->embd = mh_alloc(sizeof(float) * total_m * (size_t)p->out_dim);
+    if (!out->embd) {
+        snprintf(err, errcap, "out of memory for the image rows");
+        goto fail;
+    }
+    memcpy(out->embd, res, sizeof(float) * total_m * (size_t)p->out_dim);
+    out->n_tokens = (int)total_m;
+    out->n_embd = p->out_dim;
+    out->grid_h = out_h;
+    out->grid_w = out_w;
+    out->slice_grid_h = out_h;
+    out->slice_grid_w = out_w;
+    out->slice_tokens = m;
+    out->n_slices = n_slices;
+    out->n_patches = (int)total_n;
+    out->n_deep = 0;
+    out->seconds = mh_now() - t0;
+
+    free(x); free(hn); free(q); free(k); free(vv); free(ao); free(up); free(sc);
+    free(mg); free(mg2); free(res); free(pos); free(weff); free(pw); free(pb);
+    free(w2); free(b2);
+    free(xs); free(ys);
+    return 0;
+
+fail:
+    free(x); free(hn); free(q); free(k); free(vv); free(ao); free(up); free(sc);
+    free(mg); free(mg2); free(res); free(pos); free(weff); free(pw); free(pb);
+    free(w2); free(b2);
+    free(xs); free(ys);
+    vision_free(out);
+    return -1;
+}

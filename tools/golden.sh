@@ -6,9 +6,10 @@
 # for byte with the one recorded before the change, so that kind of drift shows
 # up here in one line.
 #
-# Media entries cover the image, audio and video prompt paths and towers:
-# a fixed picture through LFM3-Omni, speech through both audio towers, and
-# video through the LFM3 and Qwen3VL pair towers.
+# Media entries cover the image, audio, video and speech output paths:
+# a fixed picture through LFM3-Omni, speech through both audio towers, video
+# through the LFM3 and Qwen3VL pair towers, and one fixed spoken phrase through
+# the lfm3a_gen speech path.
 #
 # usage: tools/golden.sh [--update]
 #   --update  write today's replies as the new baselines
@@ -187,6 +188,39 @@ media_entry lfm3-omni-2b-video Models/LFM3-Omni-2B-F16.gguf \
             Models/mmproj-LFM3-Omni-2B-F16.gguf video "$VIDEO" "$VDPROMPT"
 media_entry qwen3vl-8B-video Models/Qwen3VL-8B-Instruct-Q4_K_M.gguf \
             Models/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf video "$VIDEO" "$VDPROMPT"
+
+# speech output: one short phrase, fixed seed and temperature, compared byte
+# for byte with the WAV recorded before the change
+SPEECH_LABEL=lfm3-omni-2b-speech
+SPEECH_PROMPT=${SPEECH_PROMPT:-"Hello world."}
+if [ ! -f "$VMODEL" ] || [ ! -f "$VMMPROJ" ]; then
+    echo "  skip   $SPEECH_LABEL (no model or projector)"
+else
+    mg_wav=$tmp/speech.wav
+    # shellcheck disable=SC2086
+    if ! taskset -c "$CORES" "$BIN" -m "$VMODEL" --mmproj "$VMMPROJ" \
+            --speech "$mg_wav" -p "$SPEECH_PROMPT" --voice female --lang en \
+            --speech-frames 24 --temp 0.7 --seed 1234 \
+            --threads "$THREADS" >/dev/null 2>/dev/null; then
+        echo "  FAIL   $SPEECH_LABEL (the run failed)"
+        fails=$((fails + 1))
+    else
+        nrun=$((nrun + 1))
+        mg_gold=$DIR/$SPEECH_LABEL.wav
+        if [ "$UPDATE" -eq 1 ]; then
+            cp "$mg_wav" "$mg_gold"
+            echo "  write  $SPEECH_LABEL"
+        elif [ ! -f "$mg_gold" ]; then
+            echo "  FAIL   $SPEECH_LABEL (no baseline: $mg_gold; run with --update)"
+            fails=$((fails + 1))
+        elif cmp -s "$mg_wav" "$mg_gold"; then
+            echo "  pass   $SPEECH_LABEL"
+        else
+            echo "  FAIL   $SPEECH_LABEL (the speech changed)"
+            fails=$((fails + 1))
+        fi
+    fi
+fi
 
 echo
 if [ "$UPDATE" -eq 1 ]; then

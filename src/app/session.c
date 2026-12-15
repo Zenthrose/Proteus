@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <string.h>
 
 #include "core/core.h"
@@ -15,8 +16,11 @@
 #include "model/sampler.h"
 #include "model/tokenizer.h"
 #include "model/weightstore.h"
+#include "audio/audio.h"
+#include "vision/lfm3gen.h"
 #include "vision/mmproj.h"
 #include "vision/vlprompt.h"
+#include "vision/vlvideo.h"
 
 struct mh_session {
     mh_model m;
@@ -56,6 +60,7 @@ struct mh_session {
     mh_mmproj mm;
     int has_mm;
     int max_pixels;
+    int video_frames;
     char image[1024];
     char audio[1024];
     char video[1024];
@@ -120,7 +125,15 @@ int session_token_count_upto(mh_session *s, const char *text, int limit)
 }
 int session_threads(const mh_session *s) { return s ? ws_threads(&s->ws) : 0; }
 int session_busy(const mh_session *s) { return s && s->busy; }
-void session_cancel(mh_session *s) { if (s) s->cancel = 1; }
+int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
+                float top_p, int greedy, const mh_gen_cb *cb, mh_stats *st,
+                char *reply, size_t replycap, char *err, size_t errcap)
+{
+    return session_ask_media(s, prompt, NULL, max_tokens, temp, top_p, greedy,
+                             cb, st, reply, replycap, err, errcap);
+}
+
+void session_cancel(mh_session *s) { if (s) s->cancel = 1; vision_cancel_all(); }
 
 int session_has_vision(const mh_session *s)
 {
@@ -135,6 +148,8 @@ const char *session_audio(const mh_session *s) { return s ? s->audio : ""; }
 const char *session_video(const mh_session *s) { return s ? s->video : ""; }
 void session_set_max_pixels(mh_session *s, int px) { if (s) s->max_pixels = px; }
 int session_max_pixels(const mh_session *s) { return s ? s->max_pixels : 0; }
+void session_set_video_frames(mh_session *s, int frames) { if (s) s->video_frames = frames; }
+int session_video_frames(const mh_session *s) { return s ? s->video_frames : 0; }
 
 void session_set_image(mh_session *s, const char *path)
 {
@@ -189,6 +204,188 @@ void session_reset_history(mh_session *s)
     conv_clear(s);
 }
 
+static const char *tts_language_name(const char *language)
+{
+    if (!language || !*language) return "American English";
+    static const struct { const char *code, *name; } tab[] = {
+        { "ar", "Arabic" }, { "da", "Danish" }, { "de", "German" },
+        { "el", "Greek" }, { "en", "American English" },
+        { "en-us", "American English" }, { "en-gb", "British English" },
+        { "fi", "Finnish" }, { "fr", "French" }, { "he", "Hebrew" },
+        { "it", "Italian" }, { "ja", "Japanese" }, { "ko", "Korean" },
+        { "nl", "Dutch" }, { "pl", "Polish" }, { "pt", "Portuguese" },
+        { "es", "Spanish" }, { "sv", "Swedish" }, { "tr", "Turkish" },
+        { "zh", "Chinese" },
+    };
+    char code[32];
+    size_t n = strlen(language);
+    if (n >= sizeof code) n = sizeof code - 1;
+    for (size_t i = 0; i < n; i++) {
+        char ch = language[i];
+        code[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+    }
+    code[n] = 0;
+    for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
+        if (strcmp(code, tab[i].code) == 0) return tab[i].name;
+    const char *dash = strchr(code, '-');
+    if (dash) {
+        const size_t base = (size_t)(dash - code);
+        for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
+            if (strlen(tab[i].code) == base && strncmp(code, tab[i].code, base) == 0)
+                return tab[i].name;
+    }
+    return language;
+}
+
+int session_speak(mh_session *s, const char *text, const char *voice,
+                  const char *language, const char *wav_path, int max_frames,
+                  float temp, unsigned seed, char *err, size_t errcap)
+{
+    if (err && errcap) err[0] = 0;
+    if (!s || !text || !*text || !wav_path || !*wav_path) {
+        snprintf(err, errcap, "speech needs text, a model and an output WAV path");
+        return -1;
+    }
+    if (pthread_mutex_trylock(&s->gen_mu) != 0) {
+        snprintf(err, errcap, "the engine is busy with another turn");
+        return -1;
+    }
+    s->busy = 1;
+    s->cancel = 0;
+    vision_clear_cancel();
+    mh_lfm3_gen *gen = NULL;
+    char *prompt = NULL;
+    int *ids = NULL;
+    int rc = -1;
+
+    if (!s->has_mm || !mmproj_has_lfm3_gen(&s->mm)) {
+        snprintf(err, errcap, "speech output needs an mmproj with the lfm3a_gen decoder");
+        goto out;
+    }
+    mh_lfm3_gen *g = NULL;
+    if (lfm3_gen_open(&s->mm, s->c.n_embd, &g, err, errcap) != 0) goto out;
+    gen = g;
+    max_frames = max_frames > 0 ? max_frames : 512;
+    const char *v = voice && *voice ? voice : "female";
+    if (strcasecmp(v, "female") != 0 && strcasecmp(v, "male") != 0) {
+        snprintf(err, errcap, "voice must be female or male");
+        goto out;
+    }
+    if (strcasecmp(v, "male") == 0) v = "male";
+    else v = "female";
+    const char *lang = tts_language_name(language);
+    const size_t pcap = strlen(text) + 320;
+    prompt = mh_alloc(pcap);
+    if (!prompt) { snprintf(err, errcap, "out of memory for the speech prompt"); goto out; }
+    snprintf(prompt, pcap,
+             "<|im_start|>system\nPerform TTS in %s using a %s voice.<|im_end|>\n"
+             "<|im_start|>user\n%s<|im_end|>\n"
+             "<|im_start|>assistant\n<think></think><|audio_start|>",
+             lang, v, text);
+    const size_t idcap = pcap * 2 + 1024;
+    ids = mh_alloc(sizeof(int) * idcap);
+    if (!ids) { snprintf(err, errcap, "out of memory for the speech prompt ids"); goto out; }
+    int np = 0;
+    const int bos = tok_bos(s->tok);
+    if (bos >= 0) ids[np++] = bos;
+    const int got = tok_encode(s->tok, prompt, ids + np, (int)idcap - np);
+    if (got <= 0) { snprintf(err, errcap, "the speech prompt tokenizes to nothing"); goto out; }
+    np += got;
+    if (np + 2 >= s->c.n_ctx) {
+        snprintf(err, errcap, "the speech prompt does not fit the %d token context", s->c.n_ctx);
+        goto out;
+    }
+    const int audio_out = tok_lookup(s->tok, "<|audio_out|>");
+    if (audio_out < 0) {
+        snprintf(err, errcap, "this vocabulary has no <|audio_out|> token");
+        goto out;
+    }
+    lfm3_gen_set_sampling(gen, temp, seed ? seed : s->seed);
+    lfm3_gen_reset(gen);
+
+    session_reset_history(s);
+    s->pos = 0;
+    s->rpos = 0;
+    float *hidden = malloc(sizeof(float) * (size_t)s->c.n_embd);
+    float *fb = malloc(sizeof(float) * (size_t)s->c.n_embd);
+    if (!hidden || !fb) {
+        free(hidden); free(fb);
+        snprintf(err, errcap, "out of memory for the speech hidden rows");
+        goto out;
+    }
+    int slice = fwd_prompt_slice(&s->c, np);
+    if (slice != s->c.bat && fwd_set_batch(&s->c, slice) != 0) {
+        free(hidden); free(fb);
+        snprintf(err, errcap, "cannot set the speech prompt slice to %d", slice);
+        goto out;
+    }
+    for (int d = 0; d < np; d += s->c.bat) {
+        int k = np - d;
+        if (k > s->c.bat) k = s->c.bat;
+        const int last = (d + k == np);
+        if (fwd_forward_vl_hidden(&s->c, ids + d, k, s->pos, NULL, NULL,
+                                  last ? hidden : NULL, 0) != 0) {
+            free(hidden); free(fb);
+            snprintf(err, errcap, "speech prompt forward failed at position %d", s->pos);
+            goto out;
+        }
+        s->pos += k;
+    }
+    s->rpos = s->pos;
+    int frames = 0, failed = 0;
+    for (int i = 0; i < max_frames; i++) {
+        if (s->cancel) { rc = -3; break; }
+        if (s->pos + 2 >= s->c.n_ctx) {
+            snprintf(err, errcap, "speech does not fit the %d token context", s->c.n_ctx);
+            failed = 1;
+            break;
+        }
+        int codes[12], eos = 0;
+        if (lfm3_gen_sample(gen, hidden, codes, &eos, err, errcap) != 0) { failed = 1; break; }
+        if (eos) break;
+        if (lfm3_gen_decode(gen, codes, err, errcap) != 0) { failed = 1; break; }
+        if (lfm3_gen_feedback(gen, codes, fb, err, errcap) != 0) { failed = 1; break; }
+        mh_fwd_vl vl;
+        memset(&vl, 0, sizeof vl);
+        unsigned char one = 1;
+        int p3[3] = { s->rpos, s->rpos, s->rpos };
+        vl.is_img = &one;
+        vl.embd = fb;
+        vl.pos3 = p3;
+        if (fwd_forward_vl_hidden(&s->c, &audio_out, 1, s->pos, &vl, NULL,
+                                  hidden, 0) != 0) {
+            snprintf(err, errcap, "speech forward failed at position %d", s->pos);
+            failed = 1;
+            break;
+        }
+        s->rpos++;
+        s->pos++;
+        frames++;
+    }
+    free(hidden);
+    free(fb);
+    if (rc == -3 || failed) goto out;
+    if (lfm3_gen_flush(gen, err, errcap) != 0) goto out;
+    int nsamples = 0;
+    const float *pcm = lfm3_gen_pcm(gen, &nsamples);
+    if (nsamples <= 0) {
+        if (!err[0]) snprintf(err, errcap, "the speech model produced no audio");
+        goto out;
+    }
+    if (mh_wav_write_mono16(wav_path, pcm, nsamples, lfm3_gen_rate(gen), err, errcap) != 0)
+        goto out;
+    MH_LOG("speech: %d frames, %d samples (%.2f s) -> %s", frames, nsamples,
+           (double)nsamples / (double)lfm3_gen_rate(gen), wav_path);
+    rc = 0;
+out:
+    lfm3_gen_free(gen);
+    free(prompt);
+    free(ids);
+    s->busy = 0;
+    pthread_mutex_unlock(&s->gen_mu);
+    return rc;
+}
+
 /* the token ids that end a turn in the templates this engine knows */
 static void find_stop_ids(mh_session *s)
 {
@@ -231,6 +428,7 @@ mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
     snprintf(s->path, sizeof s->path, "%s", model_path);
     snprintf(s->be, sizeof s->be, "%s", g_be ? g_be->name : "auto");
     s->max_pixels = 768 * 768;
+    s->video_frames = MH_VIDEO_DEFAULT_FRAMES;
     s->no_bos = o ? o->no_bos : 0;
     s->top_k = (o && o->top_k > 0) ? o->top_k : 40;
     s->repeat_penalty = (o && o->repeat_penalty > 0.0f) ? o->repeat_penalty : 1.05f;
@@ -694,9 +892,10 @@ static int encode_prompt(mh_session *s, const char *text, int add_bos, int **out
     return np;
 }
 
-int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
-                float top_p, int greedy, const mh_gen_cb *cb, mh_stats *st,
-                char *reply, size_t replycap, char *err, size_t errcap)
+int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *media,
+                      int max_tokens, float temp, float top_p, int greedy,
+                      const mh_gen_cb *cb, mh_stats *st, char *reply,
+                      size_t replycap, char *err, size_t errcap)
 {
     if (st) memset(st, 0, sizeof *st);
     if (reply && replycap) reply[0] = 0;
@@ -707,6 +906,7 @@ int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
     }
     s->busy = 1;
     s->cancel = 0;
+    vision_clear_cancel();
     int rc = -1;
 
     /* the prompt is as long as the conversation, so its buffer follows the
@@ -714,29 +914,52 @@ int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
     mh_vl_prompt vq;
     memset(&vq, 0, sizeof vq);
     int *prompt_ids = NULL;
-    const int with_mm = s->has_mm && (s->image[0] || s->audio[0] || s->video[0]);
+    mh_media_list local_media;
+    if (!media) {
+        memset(&local_media, 0, sizeof local_media);
+        if (s->image[0]) {
+            local_media.refs[local_media.n].kind = MH_MEDIA_IMAGE;
+            snprintf(local_media.refs[local_media.n].path,
+                     sizeof local_media.refs[local_media.n].path, "%s", s->image);
+            local_media.n++;
+        }
+        if (s->audio[0]) {
+            local_media.refs[local_media.n].kind = MH_MEDIA_AUDIO;
+            snprintf(local_media.refs[local_media.n].path,
+                     sizeof local_media.refs[local_media.n].path, "%s", s->audio);
+            local_media.n++;
+        }
+        if (s->video[0]) {
+            local_media.refs[local_media.n].kind = MH_MEDIA_VIDEO;
+            snprintf(local_media.refs[local_media.n].path,
+                     sizeof local_media.refs[local_media.n].path, "%s", s->video);
+            local_media.n++;
+        }
+        media = &local_media;
+    }
+    const int have_media = media->n > 0;
+    const int with_mm = s->has_mm && have_media;
     /* --no-bos keeps the prompt exactly as the text tokenizes, so a comparison
      * with another engine starts from the same ids */
     const int add_bos = s->no_bos ? 0 : s->m.g.add_bos;
     int np = 0;
-    if ((s->image[0] || s->audio[0] || s->video[0]) && !s->has_mm) {
+    if (have_media && !s->has_mm) {
         snprintf(err, errcap, "media is set, but no projector is attached; give "
                               "a projector file (/mmproj <file>)");
         goto out;
     }
     if (with_mm) {
-        /* the tower rows are made once per turn: they cost seconds, so they are
-         * not kept between turns */
         const double ti = now_s();
-        if (mh_vl_prompt_build(&s->mm, s->tok, prompt, s->image, s->audio, s->video,
-                               s->max_pixels, add_bos, &vq, err, errcap) != 0) {
+        if (mh_vl_prompt_build_assets(&s->mm, s->tok, prompt, media, s->max_pixels,
+                                      s->video_frames > 0 ? s->video_frames
+                                                          : MH_VIDEO_DEFAULT_FRAMES,
+                                      add_bos, &vq, err, errcap) != 0) {
             if (err && !err[0]) snprintf(err, errcap, "cannot prepare the media");
             goto out;
         }
         prompt_ids = vq.ids;
         np = vq.n;
-        MH_LOG("media: image \"%s\" audio \"%s\" video \"%s\", %d rows, %.1f s",
-               s->image, s->audio, s->video, vq.n_tokens, now_s() - ti);
+        MH_LOG("media: %d assets, %d rows, %.1f s", media->n, vq.n_tokens, now_s() - ti);
     } else {
         /* the ids of the part the last prompt already covered are kept */
         np = encode_prompt(s, prompt, add_bos, &prompt_ids);
