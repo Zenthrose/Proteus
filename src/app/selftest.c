@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <math.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include "core/core.h"
@@ -18,6 +19,7 @@
 #include "vision/mmproj.h"
 #include "vision/vision.h"
 #include "vision/vlprompt.h"
+#include "vision/vlvideo.h"
 
 /* the resident float copy of a model, and the reference pass that uses it;
  * --refcheck sits above their definitions and needs to name them first */
@@ -1727,6 +1729,215 @@ static int selftest_png_chunks(void)
     return failures;
 }
 
+
+/* audio and video frontends: WAV decode, resample, both mel frontends, and the
+ * y4m and frame-folder loaders. No model file is needed. */
+static void st_w16(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+}
+
+static void st_w32(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+static int selftest_media(void)
+{
+    char w16p[256], w44p[256], y4p[256], err[256] = { 0 };
+    snprintf(w16p, sizeof w16p, "/tmp/mh_selftest_%ld_a16.wav", (long)getpid());
+    snprintf(w44p, sizeof w44p, "/tmp/mh_selftest_%ld_a44.wav", (long)getpid());
+    snprintf(y4p, sizeof y4p, "/tmp/mh_selftest_%ld_v.y4m", (long)getpid());
+    int failures = 0;
+
+    printf("== audio and video frontends: WAV, mel, Y4M, frames ==\n");
+    /* 1 s 440 Hz PCM16 mono at 16 kHz */
+    {
+        const int rate = 16000, ch = 1, n = 16000;
+        const size_t data = (size_t)n * (size_t)ch * 2, total = 44 + data;
+        unsigned char *b = malloc(total);
+        if (!b) return 1;
+        memset(b, 0, total);
+        memcpy(b, "RIFF", 4); st_w32(b + 4, (unsigned)(36 + data));
+        memcpy(b + 8, "WAVEfmt ", 8); st_w32(b + 16, 16);
+        st_w16(b + 20, 1); st_w16(b + 22, (unsigned)ch);
+        st_w32(b + 24, (unsigned)rate); st_w32(b + 28, (unsigned)(rate * ch * 2));
+        st_w16(b + 32, (unsigned)(ch * 2)); st_w16(b + 34, 16);
+        memcpy(b + 36, "data", 4); st_w32(b + 40, (unsigned)data);
+        for (int i = 0; i < n; i++) {
+            const int v = (int)(12000.0 * sin(2.0 * 3.141592653589793 * 440.0 * i / rate));
+            st_w16(b + 44 + (size_t)i * 2, (unsigned)(short)v);
+        }
+        mh_write_file(w16p, b, total);
+        free(b);
+
+        mh_pcm pcm;
+        memset(&pcm, 0, sizeof pcm);
+        if (mh_wav_load(w16p, &pcm, err, sizeof err) != 0) {
+            MH_ERR("WAV load: %s", err);
+            failures++;
+        } else {
+            int ok = abs(pcm.n - 16000) <= 8 && fabs(pcm.seconds - 1.0) < 0.02;
+            for (int i = 0; i < pcm.n; i++)
+                if (!isfinite(pcm.samples[i]) || fabsf(pcm.samples[i]) > 1.01f) ok = 0;
+            printf("  WAV 16 kHz mono: %d samples, %.3f s: %s\n", pcm.n, pcm.seconds,
+                   ok ? "ok" : "FAIL");
+            if (!ok) failures++;
+
+            mh_mel_set ms;
+            memset(&ms, 0, sizeof ms);
+            if (mh_mel_gemma4a(&pcm, 128, &ms, err, sizeof err) != 0 || ms.n_chunks < 1 ||
+                ms.chunks[0].n_mel != 128 || ms.chunks[0].n_frames < 50) {
+                MH_ERR("gemma4a mel: %s", err[0] ? err : "bad shape");
+                failures++;
+            } else {
+                const int nf = ms.chunks[0].n_frames;
+                int good = 1;
+                for (int i = 0; i < 128 * nf; i++)
+                    if (!isfinite(ms.chunks[0].data[i])) good = 0;
+                const int tok = mh_mel_tokens_gemma4a(nf);
+                printf("  gemma4a mel: 128 x %d frames, %d tokens: %s\n", nf, tok,
+                       good && tok > 0 ? "ok" : "FAIL");
+                if (!good || tok <= 0) failures++;
+            }
+            mh_mel_set_free(&ms);
+
+            mh_mel lm;
+            memset(&lm, 0, sizeof lm);
+            if (mh_mel_lfm3a(&pcm, 128, &lm, err, sizeof err) != 0 ||
+                lm.n_mel != 128 || lm.n_frames < 50) {
+                MH_ERR("lfm3a mel: %s", err[0] ? err : "bad shape");
+                failures++;
+            } else {
+                int good = 1;
+                for (int i = 0; i < 128 * lm.n_frames; i++)
+                    if (!isfinite(lm.data[i])) good = 0;
+                const int tok = mh_mel_tokens_lfm3a(lm.n_frames);
+                printf("  lfm3a mel: 128 x %d frames, %d tokens: %s\n", lm.n_frames, tok,
+                       good && tok > 0 ? "ok" : "FAIL");
+                if (!good || tok <= 0) failures++;
+            }
+            mh_mel_free(&lm);
+            mh_pcm_free(&pcm);
+        }
+    }
+
+    /* 1 s 660 Hz PCM16 stereo at 44.1 kHz: mix down and resample to 16 kHz */
+    {
+        const int rate = 44100, ch = 2, n = 44100;
+        const size_t data = (size_t)n * (size_t)ch * 2, total = 44 + data;
+        unsigned char *b = malloc(total);
+        if (!b) return 1;
+        memset(b, 0, total);
+        memcpy(b, "RIFF", 4); st_w32(b + 4, (unsigned)(36 + data));
+        memcpy(b + 8, "WAVEfmt ", 8); st_w32(b + 16, 16);
+        st_w16(b + 20, 1); st_w16(b + 22, (unsigned)ch);
+        st_w32(b + 24, (unsigned)rate); st_w32(b + 28, (unsigned)(rate * ch * 2));
+        st_w16(b + 32, (unsigned)(ch * 2)); st_w16(b + 34, 16);
+        memcpy(b + 36, "data", 4); st_w32(b + 40, (unsigned)data);
+        for (int i = 0; i < n; i++) {
+            const int l = (int)(12000.0 * sin(2.0 * 3.141592653589793 * 660.0 * i / rate));
+            const int r = l / 2;
+            st_w16(b + 44 + (size_t)i * 4, (unsigned)(short)l);
+            st_w16(b + 44 + (size_t)i * 4 + 2, (unsigned)(short)r);
+        }
+        mh_write_file(w44p, b, total);
+        free(b);
+        mh_pcm pcm;
+        memset(&pcm, 0, sizeof pcm);
+        if (mh_wav_load(w44p, &pcm, err, sizeof err) != 0) {
+            MH_ERR("WAV 44.1 kHz stereo: %s", err);
+            failures++;
+        } else {
+            const int ok = abs(pcm.n - 16000) <= 16 && fabs(pcm.seconds - 1.0) < 0.02;
+            printf("  WAV 44.1 kHz stereo -> mono 16 kHz: %d samples, %.3f s: %s\n",
+                   pcm.n, pcm.seconds, ok ? "ok" : "FAIL");
+            if (!ok) failures++;
+            mh_pcm_free(&pcm);
+        }
+    }
+
+    /* two frames of 4x4 8-bit 420 Y4M */
+    {
+        unsigned char yb[256];
+        size_t off = 0;
+        const char *hdr = "YUV4MPEG2 W4 H4 F25:1 Ip A0:0 C420jpeg\n";
+        memcpy(yb, hdr, strlen(hdr));
+        off = strlen(hdr);
+        for (int f = 0; f < 2; f++) {
+            memcpy(yb + off, "FRAME\n", 6);
+            off += 6;
+            for (int i = 0; i < 16; i++) yb[off++] = (unsigned char)(128 + f * 40);
+            for (int i = 0; i < 8; i++) yb[off++] = 128;
+        }
+        mh_write_file(y4p, yb, off);
+        mh_video v;
+        memset(&v, 0, sizeof v);
+        if (mh_video_load(y4p, &v, err, sizeof err) != 0) {
+            MH_ERR("Y4M load: %s", err);
+            failures++;
+        } else {
+            int good = v.n_frames == 2 && v.frames[0].w == 4 && v.frames[0].h == 4;
+            for (int f2 = 0; f2 < v.n_frames && good; f2++)
+                for (int i = 0; i < 3 * v.frames[f2].w * v.frames[f2].h; i++) {
+                    const float c = v.frames[f2].rgb[i];
+                    if (!isfinite(c) || c < 0.0f || c > 1.0f) good = 0;
+                }
+            printf("  Y4M: %d frames of %dx%d: %s\n", v.n_frames,
+                   v.frames ? v.frames[0].w : 0, v.frames ? v.frames[0].h : 0,
+                   good ? "ok" : "FAIL");
+            if (!good) failures++;
+            mh_video_free(&v);
+        }
+    }
+
+    /* a folder of two PPM frames in name order, and one image as one frame */
+    {
+        char dir[] = "/tmp/mh_selftest_media_XXXXXX";
+        if (!mkdtemp(dir)) {
+            MH_ERR("cannot make a temp frame folder");
+            failures++;
+        } else {
+            char p0[256], p1[256];
+            snprintf(p0, sizeof p0, "%s/000.ppm", dir);
+            snprintf(p1, sizeof p1, "%s/001.ppm", dir);
+            const char *ppm0 = "P6\n2 2\n255\n\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00";
+            const char *ppm1 = "P6\n2 2\n255\n\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff";
+            mh_write_file(p0, ppm0, 15 + 12);
+            mh_write_file(p1, ppm1, 15 + 12);
+            mh_video v;
+            memset(&v, 0, sizeof v);
+            if (mh_video_load(dir, &v, err, sizeof err) != 0) {
+                MH_ERR("frame folder: %s", err);
+                failures++;
+            } else {
+                const int good = v.n_frames == 2 && v.frames[0].w == 2 &&
+                                 v.frames[0].rgb[0] > 0.9f && v.frames[0].rgb[2] < 0.1f &&
+                                 v.frames[1].rgb[0] < 0.1f && v.frames[1].rgb[2] > 0.9f;
+                printf("  frame folder: %d frames, name order: %s\n", v.n_frames,
+                       good ? "ok" : "FAIL");
+                if (!good) failures++;
+                mh_video_free(&v);
+            }
+            memset(&v, 0, sizeof v);
+            if (mh_video_load(p0, &v, err, sizeof err) != 0 || v.n_frames != 1) {
+                MH_ERR("one image as a video: %s", err[0] ? err : "wrong frame count");
+                failures++;
+            } else {
+                printf("  single image as video: 1 frame: ok\n");
+            }
+            mh_video_free(&v);
+            unlink(p0); unlink(p1); rmdir(dir);
+        }
+    }
+    unlink(w16p); unlink(w44p); unlink(y4p);
+    return failures ? 1 : 0;
+}
+
 /* the tower and the prompt glue, on a projector of our own: no model file */
 static int selftest_vision(void)
 {
@@ -1847,7 +2058,7 @@ static int selftest_vision(void)
             if (!tok || id_vs < 0 || id_im < 0 || id_ve < 0) {
                 MH_ERR("the tiny vocabulary has no image markers");
                 failures++;
-            } else if (mh_vl_prompt_build(&p, tok, "<image> a red square", ipath, 0, 0,
+            } else if (mh_vl_prompt_build(&p, tok, "<image> a red square", ipath, NULL, NULL, 0, 0,
                                           &q, err, sizeof err) != 0) {
                 MH_ERR("prompt build: %s", err);
                 failures++;
@@ -2168,6 +2379,7 @@ int run_selftest_model(void)
     failures += selftest_model_style(2025, 1);
     failures += selftest_model_style(2026, 2);
     failures += selftest_png_chunks();
+    failures += selftest_media();
     failures += selftest_vision();
     g_int8_act = user_i8;
     return failures;

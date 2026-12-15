@@ -434,6 +434,192 @@ fail:
     return -1;
 }
 
+
+static void add_audio_clamp(mh_mmproj *p, int layer, int which, const char *fmt)
+{
+    if (p->a.n_clamp >= MH_MMPROJ_MAX_ACLAMP) return;
+    char prefix[96];
+    snprintf(prefix, sizeof prefix, fmt, layer);
+    static const char *suffix[4] = { ".input_min", ".input_max", ".output_min", ".output_max" };
+    int ids[4], any = 0;
+    for (int i = 0; i < 4; i++) {
+        char nm[140];
+        snprintf(nm, sizeof nm, "%s%s", prefix, suffix[i]);
+        ids[i] = find(p, nm);
+        if (ids[i] >= 0) any = 1;
+    }
+    if (!any) return;
+    int c = p->a.n_clamp++;
+    p->a.cl[c].layer = (short)layer;
+    p->a.cl[c].which = (short)which;
+    p->a.cl[c].i_lo = ids[0];
+    p->a.cl[c].i_hi = ids[1];
+    p->a.cl[c].o_lo = ids[2];
+    p->a.cl[c].o_hi = ids[3];
+}
+
+static int open_gemma4a(mh_mmproj *p, const char *path, char *err, size_t errcap)
+{
+    const mh_gguf *g = &p->g;
+    const int L = (int)g->audio_layer;
+    p->a.n_embd = (int)g->audio_embd;
+    p->a.n_ff = (int)g->audio_ff;
+    p->a.n_layer = L;
+    p->a.n_head = (int)g->audio_head;
+    p->a.n_mel = g->audio_n_mel ? (int)g->audio_n_mel : 128;
+    p->a.eps = g->audio_eps > 0.0f ? g->audio_eps : 1e-6f;
+    if (p->a.n_embd <= 0 || p->a.n_ff <= 0 || L <= 0 || L > MH_MMPROJ_MAX_LAYER ||
+        p->a.n_head <= 0 || p->a.n_embd % p->a.n_head) {
+        snprintf(err, errcap, "%s: bad gemma4a audio sizes (%d layers, width %d, ffn %d, %d heads)",
+                 path, L, p->a.n_embd, p->a.n_ff, p->a.n_head);
+        return -1;
+    }
+    p->a.hd = p->a.n_embd / p->a.n_head;
+    if ((p->a.conv_w[0] = need(p, "a.conv1d.0.weight", err, errcap)) < 0) return -1;
+    if ((p->a.conv_norm[0] = need(p, "a.conv1d.0.norm.weight", err, errcap)) < 0) return -1;
+    if ((p->a.conv_w[1] = need(p, "a.conv1d.1.weight", err, errcap)) < 0) return -1;
+    if ((p->a.conv_norm[1] = need(p, "a.conv1d.1.norm.weight", err, errcap)) < 0) return -1;
+    if ((p->a.inp_proj = need(p, "a.input_projection.weight", err, errcap)) < 0) return -1;
+    if ((p->a.out_w = need(p, "a.pre_encode.out.weight", err, errcap)) < 0) return -1;
+    p->a.out_b = find(p, "a.pre_encode.out.bias");
+    if (p->a.out_b < 0) p->a.out_b = find(p, "a.pre_encode.out.weight.bias");
+    if ((p->a.mm_proj = need(p, "mm.a.input_projection.weight", err, errcap)) < 0) return -1;
+    for (int l = 0; l < L; l++) {
+        if ((p->a.ffn_norm[l] = need_layer(p, "a.blk.%d.ffn_norm.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.ffn_up[l] = need_layer(p, "a.blk.%d.ffn_up.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.ffn_down[l] = need_layer(p, "a.blk.%d.ffn_down.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.ffn_post[l] = need_layer(p, "a.blk.%d.ffn_post_norm.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.ffn_norm1[l] = need_layer(p, "a.blk.%d.ffn_norm_1.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.ffn_up1[l] = need_layer(p, "a.blk.%d.ffn_up_1.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.ffn_down1[l] = need_layer(p, "a.blk.%d.ffn_down_1.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.ffn_post1[l] = need_layer(p, "a.blk.%d.ffn_post_norm_1.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.attn_pre[l] = need_layer(p, "a.blk.%d.attn_pre_norm.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.attn_q[l] = need_layer(p, "a.blk.%d.attn_q.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.attn_k[l] = need_layer(p, "a.blk.%d.attn_k.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.attn_v[l] = need_layer(p, "a.blk.%d.attn_v.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.attn_out[l] = need_layer(p, "a.blk.%d.attn_out.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.attn_post[l] = need_layer(p, "a.blk.%d.attn_post_norm.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.per_dim[l] = need_layer(p, "a.blk.%d.per_dim_scale.weight", l, err, errcap)) < 0) return -1;
+        char nm[96];
+        snprintf(nm, sizeof nm, "a.blk.%d.per_dim_k_scale.weight", l);
+        p->a.per_dim_k[l] = find(p, nm);
+        if ((p->a.attn_k_rel[l] = need_layer(p, "a.blk.%d.attn_k_rel.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.ln2[l] = need_layer(p, "a.blk.%d.ln2.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.conv_in_norm[l] = need_layer(p, "a.blk.%d.conv_norm.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.conv_out_norm[l] = need_layer(p, "a.blk.%d.norm_conv.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.conv_dw[l] = need_layer(p, "a.blk.%d.conv_dw.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.conv_pw1[l] = need_layer(p, "a.blk.%d.conv_pw1.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.conv_pw2[l] = need_layer(p, "a.blk.%d.conv_pw2.weight", l, err, errcap)) < 0) return -1;
+        add_audio_clamp(p, l, MH_ACL_Q, "a.blk.%d.attn_q");
+        add_audio_clamp(p, l, MH_ACL_K, "a.blk.%d.attn_k");
+        add_audio_clamp(p, l, MH_ACL_V, "a.blk.%d.attn_v");
+        add_audio_clamp(p, l, MH_ACL_O, "a.blk.%d.attn_out");
+        add_audio_clamp(p, l, MH_ACL_FFN_UP, "a.blk.%d.ffn_up");
+        add_audio_clamp(p, l, MH_ACL_FFN_DOWN, "a.blk.%d.ffn_down");
+        add_audio_clamp(p, l, MH_ACL_FFN_UP1, "a.blk.%d.ffn_up_1");
+        add_audio_clamp(p, l, MH_ACL_FFN_DOWN1, "a.blk.%d.ffn_down_1");
+        add_audio_clamp(p, l, MH_ACL_CONV_PW1, "a.blk.%d.conv_pw1");
+        add_audio_clamp(p, l, MH_ACL_CONV_PW2, "a.blk.%d.conv_pw2");
+    }
+    const int OD = (int)p->g.tensors[p->a.mm_proj].ne[1];
+    if ((int)p->g.tensors[p->a.out_w].ne[1] != OD || OD != p->a.n_embd + 512) {
+        snprintf(err, errcap, "%s: the gemma4a output projection does not match the text width", path);
+        return -1;
+    }
+    if (g->audio_proj_dim && (int)g->audio_proj_dim != OD) {
+        snprintf(err, errcap, "%s: audio_proj_dim is %u but the audio projector gives %d",
+                 path, g->audio_proj_dim, OD);
+        return -1;
+    }
+    if (p->type != MH_MMPROJ_NONE && p->out_dim != OD) {
+        snprintf(err, errcap, "%s: the audio width %d differs from the vision width %d",
+                 path, OD, p->out_dim);
+        return -1;
+    }
+    p->a.out_dim = OD;
+    if (p->type == MH_MMPROJ_NONE) p->out_dim = OD;
+    return 0;
+}
+
+static int open_lfm3a(mh_mmproj *p, const char *path, char *err, size_t errcap)
+{
+    const mh_gguf *g = &p->g;
+    const int L = (int)g->audio_layer;
+    p->a.n_embd = (int)g->audio_embd;
+    p->a.n_ff = (int)g->audio_ff;
+    p->a.n_layer = L;
+    p->a.n_head = (int)g->audio_head;
+    p->a.n_head_kv = (int)g->audio_head_kv;
+    p->a.n_mel = g->audio_n_mel ? (int)g->audio_n_mel : 128;
+    p->a.window = g->audio_window ? (int)g->audio_window : 32;
+    p->a.eps = g->audio_eps > 0.0f ? g->audio_eps : 1e-5f;
+    if (p->a.n_embd <= 0 || p->a.n_ff <= 0 || L <= 0 || L > MH_MMPROJ_MAX_LAYER ||
+        p->a.n_head <= 0 || p->a.n_head_kv <= 0 || p->a.n_head % p->a.n_head_kv ||
+        p->a.n_embd % p->a.n_head || p->a.n_mel % 8) {
+        snprintf(err, errcap, "%s: bad lfm3a audio sizes (%d layers, width %d, ffn %d, %d heads)",
+                 path, L, p->a.n_embd, p->a.n_ff, p->a.n_head);
+        return -1;
+    }
+    p->a.hd = p->a.n_embd / p->a.n_head;
+    if ((p->a.c0w = need(p, "a.conv1d.0.weight", err, errcap)) < 0) return -1;
+    if ((p->a.c0b = need(p, "a.conv1d.0.bias", err, errcap)) < 0) return -1;
+    if ((p->a.c2w = need(p, "a.conv1d.2.weight", err, errcap)) < 0) return -1;
+    if ((p->a.c2b = need(p, "a.conv1d.2.bias", err, errcap)) < 0) return -1;
+    if ((p->a.c3w = need(p, "a.conv1d.3.weight", err, errcap)) < 0) return -1;
+    if ((p->a.c3b = need(p, "a.conv1d.3.bias", err, errcap)) < 0) return -1;
+    if ((p->a.c5w = need(p, "a.conv1d.5.weight", err, errcap)) < 0) return -1;
+    if ((p->a.c5b = need(p, "a.conv1d.5.bias", err, errcap)) < 0) return -1;
+    if ((p->a.c6w = need(p, "a.conv1d.6.weight", err, errcap)) < 0) return -1;
+    if ((p->a.c6b = need(p, "a.conv1d.6.bias", err, errcap)) < 0) return -1;
+    if ((p->a.pre_w = need(p, "a.pre_encode.out.weight", err, errcap)) < 0) return -1;
+    if ((p->a.pre_b = need(p, "a.pre_encode.out.bias", err, errcap)) < 0) return -1;
+    if ((p->a.post_ln = need(p, "a.post_ln.weight", err, errcap)) < 0) return -1;
+    if ((p->a.mm0w = need(p, "mm.a.mlp.0.weight", err, errcap)) < 0) return -1;
+    if ((p->a.mm0b = need(p, "mm.a.mlp.0.bias", err, errcap)) < 0) return -1;
+    if ((p->a.mm1w = need(p, "mm.a.mlp.1.weight", err, errcap)) < 0) return -1;
+    if ((p->a.mm1b = need(p, "mm.a.mlp.1.bias", err, errcap)) < 0) return -1;
+    if ((p->a.mm3w = need(p, "mm.a.mlp.3.weight", err, errcap)) < 0) return -1;
+    if ((p->a.mm3b = need(p, "mm.a.mlp.3.bias", err, errcap)) < 0) return -1;
+    for (int l = 0; l < L; l++) {
+        if ((p->a.lf_ln1[l] = need_layer(p, "a.blk.%d.ln1.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.lf_ln2[l] = need_layer(p, "a.blk.%d.ln2.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.lf_gate[l] = need_layer(p, "a.blk.%d.ffn_gate.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.lf_up[l] = need_layer(p, "a.blk.%d.ffn_up.weight", l, err, errcap)) < 0) return -1;
+        if ((p->a.lf_down[l] = need_layer(p, "a.blk.%d.ffn_down.weight", l, err, errcap)) < 0) return -1;
+        char nm[96];
+        snprintf(nm, sizeof nm, "a.blk.%d.conv_dw.weight", l);
+        p->a.lf_dw[l] = find(p, nm);
+        if (p->a.lf_dw[l] >= 0) {
+            if ((p->a.lf_pw1[l] = need_layer(p, "a.blk.%d.conv_pw1.weight", l, err, errcap)) < 0) return -1;
+            if ((p->a.lf_pw2[l] = need_layer(p, "a.blk.%d.conv_pw2.weight", l, err, errcap)) < 0) return -1;
+            p->a.lf_q[l] = p->a.lf_k[l] = p->a.lf_v[l] = p->a.lf_o[l] = -1;
+            p->a.lf_qn[l] = p->a.lf_kn[l] = -1;
+        } else {
+            if ((p->a.lf_q[l] = need_layer(p, "a.blk.%d.attn_q.weight", l, err, errcap)) < 0) return -1;
+            if ((p->a.lf_k[l] = need_layer(p, "a.blk.%d.attn_k.weight", l, err, errcap)) < 0) return -1;
+            if ((p->a.lf_v[l] = need_layer(p, "a.blk.%d.attn_v.weight", l, err, errcap)) < 0) return -1;
+            if ((p->a.lf_o[l] = need_layer(p, "a.blk.%d.attn_out.weight", l, err, errcap)) < 0) return -1;
+            if ((p->a.lf_qn[l] = need_layer(p, "a.blk.%d.attn_q_norm.weight", l, err, errcap)) < 0) return -1;
+            if ((p->a.lf_kn[l] = need_layer(p, "a.blk.%d.attn_k_norm.weight", l, err, errcap)) < 0) return -1;
+            p->a.lf_pw1[l] = p->a.lf_pw2[l] = -1;
+        }
+    }
+    const int OD = (int)p->g.tensors[p->a.mm3w].ne[1];
+    if (g->audio_proj_dim && (int)g->audio_proj_dim != OD) {
+        snprintf(err, errcap, "%s: audio_proj_dim is %u but the audio projector gives %d",
+                 path, g->audio_proj_dim, OD);
+        return -1;
+    }
+    if (p->type != MH_MMPROJ_NONE && p->out_dim != OD) {
+        snprintf(err, errcap, "%s: the audio width %d differs from the vision width %d",
+                 path, OD, p->out_dim);
+        return -1;
+    }
+    p->a.out_dim = OD;
+    if (p->type == MH_MMPROJ_NONE) p->out_dim = OD;
+    return 0;
+}
+
 int mmproj_open(mh_mmproj *p, const char *path, char *err, size_t errcap)
 {
     memset(p, 0, sizeof *p);
@@ -443,27 +629,29 @@ int mmproj_open(mh_mmproj *p, const char *path, char *err, size_t errcap)
     if (gguf_load(&p->g, path, err, errcap) != 0) return -1;
     snprintf(p->path, sizeof p->path, "%s", path);
 
-    if (!p->g.has_vision) {
-        snprintf(err, errcap, "%s: no vision encoder in this file (clip.has_vision_encoder "
-                              "is not set)", path);
+    if (!p->g.has_vision && !p->g.has_audio) {
+        snprintf(err, errcap, "%s: no vision or audio encoder in this file", path);
         goto fail;
     }
     p->type = MH_MMPROJ_NONE;
     p->type_name = p->g.mmproj_type[0] ? p->g.mmproj_type : "none";
+    p->atype = MH_MMPROJ_AUDIO_NONE;
+    p->atype_name = "none";
+    if (!p->g.has_vision) goto open_audio;
     if (strcmp(p->type_name, "gemma4v") == 0) {
         p->type = MH_MMPROJ_GEMMA4V;
         if (open_gemma4v(p, path, err, errcap) != 0) goto fail;
-        goto have_tensors;
+        goto open_audio;
     }
     if (strcmp(p->type_name, "kimivl") == 0) {
         p->type = MH_MMPROJ_KIMIVL;
         if (open_kimivl(p, path, err, errcap) != 0) goto fail;
-        goto have_tensors;
+        goto open_audio;
     }
     if (strcmp(p->type_name, "lfm3vl") == 0) {
         p->type = MH_MMPROJ_LFM3VL;
         if (open_lfm3vl(p, path, err, errcap) != 0) goto fail;
-        goto have_tensors;
+        goto open_audio;
     }
     if (strcmp(p->type_name, "qwen3vl_merger") != 0) {
         if (!p->g.mmproj_type[0])
@@ -629,7 +817,26 @@ int mmproj_open(mh_mmproj *p, const char *path, char *err, size_t errcap)
         goto fail;
     }
 
-have_tensors:
+open_audio:
+    if (p->g.has_audio) {
+        p->atype_name = p->g.audio_type[0] ? p->g.audio_type : "none";
+        if (strcmp(p->atype_name, "gemma4a") == 0) {
+            p->atype = MH_MMPROJ_GEMMA4A;
+            if (open_gemma4a(p, path, err, errcap) != 0) goto fail;
+        } else if (strcmp(p->atype_name, "lfm3a") == 0) {
+            p->atype = MH_MMPROJ_LFM3A;
+            if (open_lfm3a(p, path, err, errcap) != 0) goto fail;
+        } else {
+            snprintf(err, errcap, "%s: audio projector \"%s\" is not supported yet; "
+                     "this build runs gemma4a and lfm3a", path, p->atype_name);
+            goto fail;
+        }
+    }
+    if (p->type == MH_MMPROJ_NONE && p->atype == MH_MMPROJ_AUDIO_NONE) {
+        snprintf(err, errcap, "%s: no supported tower in this file", path);
+        goto fail;
+    }
+
     if (ws_open_second(&p->ws, path, 16u << 20) != 0) {
         snprintf(err, errcap, "%s: cannot open the weight store", path);
         goto fail;
@@ -637,17 +844,23 @@ have_tensors:
     p->open = 1;
     p->g.path[0] = 0;   /* the store owns the file now; the header is all we need */
 
-    if (p->ws.resident_bytes)
-        MH_LOG("mmproj: %s, %s, %d layers, width %d, %d heads of %d, patch %d, merge %d, "
-               "%d deepstack, %d clamps, out %d, resident %.0f MiB",
-               path, p->type_name, p->n_layer, p->n_embd, p->n_head, p->hd, p->patch,
-               p->merge, p->n_deep, p->n_clamp, p->out_dim,
-               (double)p->ws.resident_bytes / 1048576.0);
-    else
-        MH_LOG("mmproj: %s, %s, %d layers, width %d, %d heads of %d, patch %d, merge %d, "
-               "%d deepstack, %d clamps, out %d, streamed from disk",
-               path, p->type_name, p->n_layer, p->n_embd, p->n_head, p->hd, p->patch,
-               p->merge, p->n_deep, p->n_clamp, p->out_dim);
+    if (p->type != MH_MMPROJ_NONE) {
+        if (p->ws.resident_bytes)
+            MH_LOG("mmproj: %s, %s, %d layers, width %d, %d heads of %d, patch %d, merge %d, "
+                   "%d deepstack, %d clamps, out %d, resident %.0f MiB",
+                   path, p->type_name, p->n_layer, p->n_embd, p->n_head, p->hd, p->patch,
+                   p->merge, p->n_deep, p->n_clamp, p->out_dim,
+                   (double)p->ws.resident_bytes / 1048576.0);
+        else
+            MH_LOG("mmproj: %s, %s, %d layers, width %d, %d heads of %d, patch %d, merge %d, "
+                   "%d deepstack, %d clamps, out %d, streamed from disk",
+                   path, p->type_name, p->n_layer, p->n_embd, p->n_head, p->hd, p->patch,
+                   p->merge, p->n_deep, p->n_clamp, p->out_dim);
+    }
+    if (p->atype != MH_MMPROJ_AUDIO_NONE)
+        MH_LOG("mmproj audio: %s, %s, %d layers, width %d, %d heads of %d, %d mel bins, out %d",
+               path, p->atype_name, p->a.n_layer, p->a.n_embd, p->a.n_head, p->a.hd,
+               p->a.n_mel, p->a.out_dim);
     return 0;
 
 fail:

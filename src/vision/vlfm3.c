@@ -137,11 +137,12 @@ static void rope2d(float *v, int n_head, int hd, int py, int px)
     }
 }
 
-int vision_lfm3_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
-                       mh_vision_out *out, char *err, size_t errcap)
+static int lfm3_encode2(mh_mmproj *p, const mh_image *img0, const mh_image *img1,
+                        int max_pixels, mh_vision_out *out, char *err, size_t errcap)
 {
     memset(out, 0, sizeof *out);
-    if (!img || !img->rgb || img->w <= 0 || img->h <= 0) {
+    if (!img0 || !img0->rgb || img0->w <= 0 || img0->h <= 0 ||
+        (img1 && (!img1->rgb || img1->w <= 0 || img1->h <= 0))) {
         snprintf(err, errcap, "the image is empty");
         return -1;
     }
@@ -157,7 +158,7 @@ int vision_lfm3_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
     const int factor = P * merge;
 
     int tw = 0, th = 0;
-    if (vision_target_size(img->w, img->h, factor, max_pixels, &tw, &th) != 0) {
+    if (vision_target_size(img0->w, img0->h, factor, max_pixels, &tw, &th) != 0) {
         snprintf(err, errcap, "cannot size the image for this tower");
         return -1;
     }
@@ -175,12 +176,23 @@ int vision_lfm3_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
     }
     const int mw = gw / merge, mh = gh / merge, m = mw * mh;
 
-    mh_image fit;
+    mh_image fit, fit1;
     memset(&fit, 0, sizeof fit);
-    if (tw != img->w || th != img->h) {
-        if (mh_image_resize(img, tw, th, &fit, err, errcap) != 0) return -1;
+    memset(&fit1, 0, sizeof fit1);
+    if (tw != img0->w || th != img0->h) {
+        if (mh_image_resize(img0, tw, th, &fit, err, errcap) != 0) return -1;
     }
-    const mh_image *src = (tw != img->w || th != img->h) ? &fit : img;
+    const mh_image *src = (tw != img0->w || th != img0->h) ? &fit : img0;
+    const mh_image *src1 = src;
+    if (img1 && (tw != img1->w || th != img1->h)) {
+        if (mh_image_resize(img1, tw, th, &fit1, err, errcap) != 0) {
+            mh_image_free(&fit);
+            return -1;
+        }
+        src1 = &fit1;
+    } else if (img1) {
+        src1 = img1;
+    }
 
     float *x    = mh_alloc(sizeof(float) * (size_t)n * C);
     float *hn   = mh_alloc(sizeof(float) * (size_t)n * C);
@@ -242,6 +254,16 @@ int vision_lfm3_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
             float *dst = x + ((size_t)py * (size_t)gw + (size_t)px) * (size_t)C;
             g_be->matvec_f32(dst, we0, patch, C, (int)pv);
             if (p->idx_patch1 >= 0) {
+                if (img1) {
+                    size_t kk2 = 0;
+                    for (int c = 0; c < 3; c++)
+                        for (int ky = 0; ky < P; ky++)
+                            for (int kx = 0; kx < P; kx++) {
+                                const int y = py * P + ky, xx = px * P + kx;
+                                const float u = src1->rgb[((size_t)y * (size_t)src1->w + (size_t)xx) * 3 + (size_t)c];
+                                patch[kk2++] = (u - p->mean[c]) / p->std[c];
+                            }
+                }
                 g_be->matvec_f32(tmp, we1, patch, C, (int)pv);
                 for (int j = 0; j < C; j++) dst[j] += tmp[j];
             }
@@ -395,6 +417,10 @@ int vision_lfm3_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
     out->grid_h = mh;
     out->n_patches = n;
     out->embd = res;
+    out->n_slices = 1;
+    out->slice_tokens = m;
+    out->slice_grid_w = mw;
+    out->slice_grid_h = mh;
     out->seconds = mh_now() - t0;
     res = NULL;
     goto done;
@@ -407,5 +433,18 @@ done:
     free(gate); free(up); free(act); free(mg); free(res); free(we0); free(we1);
     free(tmp); free(lnw); free(lnb); free(qnw); free(knw); free(bias); free(xs); free(ys);
     if (fit.rgb) mh_image_free(&fit);
+    if (fit1.rgb) mh_image_free(&fit1);
     return out->embd ? 0 : -1;
+}
+
+int vision_lfm3_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
+                       mh_vision_out *out, char *err, size_t errcap)
+{
+    return lfm3_encode2(p, img, NULL, max_pixels, out, err, errcap);
+}
+
+int vision_lfm3_encode_pair(mh_mmproj *p, const mh_image *img0, const mh_image *img1,
+                            int max_pixels, mh_vision_out *out, char *err, size_t errcap)
+{
+    return lfm3_encode2(p, img0, img1, max_pixels, out, err, errcap);
 }

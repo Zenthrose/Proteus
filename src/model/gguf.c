@@ -395,11 +395,37 @@ static int gguf_read(mh_gguf *g, const char *path, char *err, size_t errcap)
         } else if (strcmp(key, "tokenizer.ggml.add_bos_token") == 0) {
             uint32_t v = 1;
             if (read_scalar_u32(&r, type, &v) == 0) { g->add_bos = v ? 1 : 0; handled = 1; }
-        } else if (strncmp(key, "clip.audio.", 11) == 0 ||
-                   strncmp(key, "clip.gen.", 9) == 0) {
-            /* an audio tower and the speech decoder sit next to the vision one.
-             * This build does not run them, and their sizes must not overwrite
-             * the vision ones, so every audio key is skipped here. */
+        } else if (strncmp(key, "clip.audio.", 11) == 0) {
+            /* The audio tower has its own sizes: they go into audio_* fields so
+             * the vision tower's sizes stay untouched. */
+            if (strcmp(key, "clip.audio.projector_type") == 0 && type == GV_STRING) {
+                char *s = NULL;
+                if (rd_string(&r, &s, 0) == 0) {
+                    snprintf(g->audio_type, sizeof g->audio_type, "%s", s);
+                    free(s);
+                    handled = 1;
+                }
+            } else if (strcmp(key, "clip.audio.projection_dim") == 0) {
+                handled = read_scalar_u32(&r, type, &g->audio_proj_dim) == 0;
+            } else if (strcmp(key, "clip.audio.embedding_length") == 0) {
+                handled = read_scalar_u32(&r, type, &g->audio_embd) == 0;
+            } else if (strcmp(key, "clip.audio.feed_forward_length") == 0) {
+                handled = read_scalar_u32(&r, type, &g->audio_ff) == 0;
+            } else if (strcmp(key, "clip.audio.block_count") == 0) {
+                handled = read_scalar_u32(&r, type, &g->audio_layer) == 0;
+            } else if (strcmp(key, "clip.audio.attention.head_count") == 0) {
+                handled = read_scalar_u32(&r, type, &g->audio_head) == 0;
+            } else if (strcmp(key, "clip.audio.attention.head_count_kv") == 0) {
+                handled = read_scalar_u32(&r, type, &g->audio_head_kv) == 0;
+            } else if (strcmp(key, "clip.audio.attention.layer_norm_epsilon") == 0) {
+                handled = read_scalar_f32(&r, type, &g->audio_eps) == 0;
+            } else if (strcmp(key, "clip.audio.num_mel_bins") == 0) {
+                handled = read_scalar_u32(&r, type, &g->audio_n_mel) == 0;
+            } else if (strcmp(key, "clip.audio.window_size") == 0) {
+                handled = read_scalar_u32(&r, type, &g->audio_window) == 0;
+            }
+        } else if (strncmp(key, "clip.gen.", 9) == 0) {
+            /* the speech decoder sits next to the audio tower; not run here */
         } else if (key_is(key, "block_count")) {
             handled = read_scalar_u32(&r, type, &g->n_layer) == 0;
         } else if (key_is(key, "embedding_length")) {

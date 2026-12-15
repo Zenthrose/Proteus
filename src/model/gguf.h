@@ -47,6 +47,10 @@ typedef struct {
     char     mmproj_type[32];
     int      has_vision;
     int      has_audio;                  /* gemma keeps an audio tower too */
+    char     audio_type[32];             /* clip.audio.projector_type */
+    uint32_t audio_proj_dim, audio_embd, audio_ff, audio_layer, audio_head;
+    uint32_t audio_head_kv, audio_n_mel, audio_window;
+    float    audio_eps;
     uint32_t vision_image_size, vision_patch, vision_merge, vision_proj_dim;
     uint32_t vision_scale;               /* gemma4v: the pool window */
     float    vision_mean[3], vision_std[3], vision_eps;

@@ -158,25 +158,16 @@ static void *xalloc(size_t n, int *ok)
     return p;
 }
 
-int vision_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
-                  mh_vision_out *out, char *err, size_t errcap)
+static int qwen3_encode2(mh_mmproj *p, const mh_image *img0, const mh_image *img1,
+                         int max_pixels, mh_vision_out *out, char *err, size_t errcap)
 {
     memset(out, 0, sizeof *out);
     if (!p || !p->open) {
         snprintf(err, errcap, "no usable vision tower");
         return -1;
     }
-    if (p->type == MH_MMPROJ_GEMMA4V)
-        return vision_gemma4_encode(p, img, max_pixels, out, err, errcap);
-    if (p->type == MH_MMPROJ_KIMIVL)
-        return vision_kimivl_encode(p, img, max_pixels, out, err, errcap);
-    if (p->type == MH_MMPROJ_LFM3VL)
-        return vision_lfm3_encode(p, img, max_pixels, out, err, errcap);
-    if (p->type != MH_MMPROJ_QWEN3VL) {
-        snprintf(err, errcap, "no usable vision tower");
-        return -1;
-    }
-    if (!img || !img->rgb || img->w <= 0 || img->h <= 0) {
+    if (!img0 || !img0->rgb || img0->w <= 0 || img0->h <= 0 ||
+        (img1 && (!img1->rgb || img1->w <= 0 || img1->h <= 0))) {
         snprintf(err, errcap, "the image is empty");
         return -1;
     }
@@ -192,7 +183,7 @@ int vision_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
     const int factor = P * p->merge;
 
     int tw = 0, th = 0;
-    if (vision_target_size(img->w, img->h, factor, max_pixels, &tw, &th) != 0) {
+    if (vision_target_size(img0->w, img0->h, factor, max_pixels, &tw, &th) != 0) {
         snprintf(err, errcap, "cannot size the image for this tower");
         return -1;
     }
@@ -210,12 +201,23 @@ int vision_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
     }
     const int m = n / (p->merge * p->merge);
 
-    mh_image fit;
+    mh_image fit, fit1;
     memset(&fit, 0, sizeof fit);
-    if (tw != img->w || th != img->h) {
-        if (mh_image_resize(img, tw, th, &fit, err, errcap) != 0) return -1;
+    memset(&fit1, 0, sizeof fit1);
+    if (tw != img0->w || th != img0->h) {
+        if (mh_image_resize(img0, tw, th, &fit, err, errcap) != 0) return -1;
     }
-    const mh_image *src = (tw != img->w || th != img->h) ? &fit : img;
+    const mh_image *src = (tw != img0->w || th != img0->h) ? &fit : img0;
+    const mh_image *src1 = src;
+    if (img1 && (tw != img1->w || th != img1->h)) {
+        if (mh_image_resize(img1, tw, th, &fit1, err, errcap) != 0) {
+            mh_image_free(&fit);
+            return -1;
+        }
+        src1 = &fit1;
+    } else if (img1) {
+        src1 = img1;
+    }
 
     int ok = 1;
     float *x     = xalloc(sizeof(float) * (size_t)n * C, &ok);
@@ -229,6 +231,7 @@ int vision_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
     float *res   = xalloc(sizeof(float) * (size_t)m * (size_t)p->out_dim, &ok);
     float *weff  = xalloc(sizeof(float) * (size_t)C * (size_t)3 * P * P, &ok);
     float *w2    = xalloc(sizeof(float) * (size_t)C * (size_t)3 * P * P, &ok);
+    float *ptmp  = xalloc(sizeof(float) * C, &ok);
     float *pbias = xalloc(sizeof(float) * C, &ok);
     size_t bmax = (size_t)FF;
     if (bmax < (size_t)(3 * C)) bmax = (size_t)(3 * C);
@@ -261,8 +264,10 @@ int vision_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
             snprintf(err, errcap, "cannot read the second patch embedding");
             goto fail;
         }
-        const size_t nw = (size_t)C * (size_t)3 * P * P;
-        for (size_t i = 0; i < nw; i++) weff[i] += w2[i];
+        if (!img1) {
+            const size_t nw = (size_t)C * (size_t)3 * P * P;
+            for (size_t i = 0; i < nw; i++) weff[i] += w2[i];
+        }
     }
     if (read_vec(p, p->idx_patch_b, pbias) != 0) {
         snprintf(err, errcap, "cannot read the patch embedding bias");
@@ -291,6 +296,18 @@ int vision_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
             }
             float *row = x + ((size_t)py * (size_t)gw + (size_t)px) * (size_t)C;
             g_be->matvec_f32(row, weff, patch, C, (int)pv);
+            if (img1) {
+                size_t k2 = 0;
+                for (int c = 0; c < 3; c++)
+                    for (int ky = 0; ky < P; ky++)
+                        for (int kx = 0; kx < P; kx++) {
+                            const int y = py * P + ky, xx = px * P + kx;
+                            const float v = src1->rgb[((size_t)y * (size_t)src1->w + (size_t)xx) * 3 + (size_t)c];
+                            patch[k2++] = (v - p->mean[c]) / p->std[c];
+                        }
+                g_be->matvec_f32(ptmp, p->idx_patch1 >= 0 ? w2 : weff, patch, C, (int)pv);
+                for (int j = 0; j < C; j++) row[j] += ptmp[j];
+            }
             for (int j = 0; j < C; j++) row[j] += pbias[j];
         }
     }
@@ -511,27 +528,247 @@ int vision_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
     out->grid_w = gw / p->merge;
     out->n_patches = n;
     out->n_deep = p->n_deep;
+    out->n_slices = 1;
+    out->slice_tokens = m;
+    out->slice_grid_h = out->grid_h;
+    out->slice_grid_w = out->grid_w;
     out->seconds = mh_now() - t0;
 
-    free(weff); free(w2); free(pbias); free(pos);
+    free(weff); free(w2); free(ptmp); free(pbias); free(pos);
     free(x); free(hn); free(qkv); free(ao); free(act); free(att);
     free(mg); free(hid); free(res);
     free(bias); free(lnw); free(lnb);
     free(csr); free(snr); free(csc); free(snc);
     free(xs); free(ys);
     mh_image_free(&fit);
+    if (fit1.rgb) mh_image_free(&fit1);
     return 0;
 
 fail:
-    free(weff); free(w2); free(pbias); free(pos);
+    free(weff); free(w2); free(ptmp); free(pbias); free(pos);
     free(x); free(hn); free(qkv); free(ao); free(act); free(att);
     free(mg); free(hid); free(res);
     free(bias); free(lnw); free(lnb);
     free(csr); free(snr); free(csc); free(snc);
     free(xs); free(ys);
     mh_image_free(&fit);
+    if (fit1.rgb) mh_image_free(&fit1);
     vision_free(out);
     return -1;
+}
+
+int vision_encode(mh_mmproj *p, const mh_image *img, int max_pixels,
+                  mh_vision_out *out, char *err, size_t errcap)
+{
+    memset(out, 0, sizeof *out);
+    if (!p || !p->open) {
+        snprintf(err, errcap, "no usable vision tower");
+        return -1;
+    }
+    int rc;
+    if (p->type == MH_MMPROJ_GEMMA4V)
+        rc = vision_gemma4_encode(p, img, max_pixels, out, err, errcap);
+    else if (p->type == MH_MMPROJ_KIMIVL)
+        rc = vision_kimivl_encode(p, img, max_pixels, out, err, errcap);
+    else if (p->type == MH_MMPROJ_LFM3VL)
+        rc = vision_lfm3_encode(p, img, max_pixels, out, err, errcap);
+    else if (p->type == MH_MMPROJ_QWEN3VL)
+        rc = qwen3_encode2(p, img, NULL, max_pixels, out, err, errcap);
+    else {
+        snprintf(err, errcap, "no usable vision tower");
+        return -1;
+    }
+    if (rc == 0 && out->n_slices == 0) {
+        out->n_slices = 1;
+        out->slice_tokens = out->n_tokens;
+        out->slice_grid_h = out->grid_h;
+        out->slice_grid_w = out->grid_w;
+    }
+    return rc;
+}
+
+/* append one tower output to the growing video output */
+static int vl_append(mh_vision_out *acc, int *total, int *embd, int *deep,
+                     int *n_slices, int *slice_tokens, int *sgw, int *sgh,
+                     mh_vision_out *one, char *err, size_t errcap)
+{
+    const int st = one->slice_tokens ? one->slice_tokens : one->n_tokens;
+    const int gw = one->slice_grid_w ? one->slice_grid_w : one->grid_w;
+    const int gh = one->slice_grid_h ? one->slice_grid_h : one->grid_h;
+    if (st <= 0 || one->embd == NULL) {
+        snprintf(err, errcap, "a tower slice holds no rows");
+        return -1;
+    }
+    if (*n_slices == 0) {
+        *slice_tokens = st;
+        *sgw = gw;
+        *sgh = gh;
+        *embd = one->n_embd;
+        *deep = one->n_deep;
+    } else if (st != *slice_tokens || one->n_embd != *embd ||
+               one->n_deep != *deep) {
+        snprintf(err, errcap, "the tower slices do not have the same shape");
+        return -1;
+    }
+    const int old_tot = *total;
+    const size_t tot = (size_t)old_tot + (size_t)st;
+    float *ne = realloc(acc->embd, sizeof(float) * tot * (size_t)*embd);
+    if (!ne) {
+        snprintf(err, errcap, "out of memory for the video rows");
+        return -1;
+    }
+    acc->embd = ne;
+    memcpy(acc->embd + (size_t)old_tot * (size_t)*embd, one->embd,
+           sizeof(float) * (size_t)st * (size_t)*embd);
+    for (int d = 0; d < *deep; d++) {
+        if (!one->deep[d]) {
+            snprintf(err, errcap, "a tower slice has no deepstack rows");
+            return -1;
+        }
+        float *nd = realloc(acc->deep[d], sizeof(float) * tot * (size_t)*embd);
+        if (!nd) {
+            snprintf(err, errcap, "out of memory for the video deepstack rows");
+            return -1;
+        }
+        acc->deep[d] = nd;
+        memcpy(acc->deep[d] + (size_t)old_tot * (size_t)*embd, one->deep[d],
+               sizeof(float) * (size_t)st * (size_t)*embd);
+    }
+    *total = (int)tot;
+    (*n_slices)++;
+    acc->n_deep = *deep;
+    return 0;
+}
+
+int vision_encode_frames(mh_mmproj *p, const mh_image *frames, int n_frames,
+                         int max_pixels, mh_vision_out *out, char *err,
+                         size_t errcap)
+{
+    memset(out, 0, sizeof *out);
+    if (!p || !p->open || p->type == MH_MMPROJ_NONE) {
+        snprintf(err, errcap, "no usable vision tower");
+        return -1;
+    }
+    if (!frames || n_frames <= 0) {
+        snprintf(err, errcap, "the video has no frames");
+        return -1;
+    }
+    if (n_frames == 1) return vision_encode(p, &frames[0], max_pixels, out, err, errcap);
+    if (max_pixels <= 0) max_pixels = (768 * 768);
+    const int factor = p->patch * p->merge;
+    int tw = 0, th = 0;
+    if (factor <= 0 ||
+        vision_target_size(frames[0].w, frames[0].h, factor, max_pixels, &tw, &th) != 0) {
+        snprintf(err, errcap, "cannot size the video frames for this tower");
+        return -1;
+    }
+    const mh_image **src = calloc((size_t)n_frames, sizeof(*src));
+    mh_image *fit = calloc((size_t)n_frames, sizeof(*fit));
+    if (!src || !fit) {
+        free(src); free(fit);
+        snprintf(err, errcap, "out of memory for the video frames");
+        return -1;
+    }
+    int rc = -1;
+    for (int i = 0; i < n_frames; i++) {
+        if (frames[i].w == tw && frames[i].h == th) {
+            src[i] = &frames[i];
+        } else {
+            if (mh_image_resize(&frames[i], tw, th, &fit[i], err, errcap) != 0) goto out;
+            src[i] = &fit[i];
+        }
+    }
+    int total = 0, embd = 0, n_slices = 0, slice_tokens = 0, sgw = 0, sgh = 0;
+    int deep = 0;
+    double secs = 0.0;
+    const int pair_type = p->type == MH_MMPROJ_QWEN3VL || p->type == MH_MMPROJ_LFM3VL;
+    const int groups = pair_type ? (n_frames + 1) / 2 : n_frames;
+    for (int g = 0; g < groups; g++) {
+        mh_vision_out one;
+        memset(&one, 0, sizeof one);
+        int r;
+        if (pair_type) {
+            const mh_image *f0 = src[2 * g];
+            const mh_image *f1 = (2 * g + 1 < n_frames) ? src[2 * g + 1] : src[2 * g];
+            if (p->type == MH_MMPROJ_QWEN3VL)
+                r = qwen3_encode2(p, f0, f1, max_pixels, &one, err, errcap);
+            else
+                r = vision_lfm3_encode_pair(p, f0, f1, max_pixels, &one, err, errcap);
+        } else {
+            r = vision_encode(p, src[g], max_pixels, &one, err, errcap);
+        }
+        if (r != 0) {
+            vision_free(&one);
+            goto out;
+        }
+        secs += one.seconds;
+        if (vl_append(out, &total, &embd, &deep, &n_slices, &slice_tokens,
+                      &sgw, &sgh, &one, err, errcap) != 0) {
+            vision_free(&one);
+            goto out;
+        }
+        vision_free(&one);
+    }
+    out->n_tokens = total;
+    out->n_embd = embd;
+    out->n_patches = total;
+    out->grid_h = sgh;
+    out->grid_w = sgw;
+    out->slice_grid_h = sgh;
+    out->slice_grid_w = sgw;
+    out->slice_tokens = slice_tokens;
+    out->n_slices = n_slices;
+    out->seconds = secs;
+    rc = 0;
+out:
+    for (int i = 0; i < n_frames; i++) if (fit[i].rgb) mh_image_free(&fit[i]);
+    free(fit);
+    free(src);
+    if (rc != 0) vision_free(out);
+    return rc;
+}
+
+int vision_encode_audio(mh_mmproj *p, const char *path, mh_vision_out *out,
+                        char *err, size_t errcap)
+{
+    memset(out, 0, sizeof *out);
+    const double t0 = mh_now();
+    if (!p || !p->open || p->atype == MH_MMPROJ_AUDIO_NONE) {
+        snprintf(err, errcap, "this projector has no audio tower");
+        return -1;
+    }
+    mh_pcm pcm;
+    memset(&pcm, 0, sizeof pcm);
+    if (mh_wav_load(path, &pcm, err, errcap) != 0) return -1;
+    int rc = -1;
+    if (p->atype == MH_MMPROJ_GEMMA4A) {
+        mh_mel_set mels;
+        memset(&mels, 0, sizeof mels);
+        if (mh_mel_gemma4a(&pcm, p->a.n_mel, &mels, err, errcap) == 0) {
+            rc = vision_gemma4a_encode(p, &mels, out, err, errcap);
+            mh_mel_set_free(&mels);
+        }
+    } else if (p->atype == MH_MMPROJ_LFM3A) {
+        mh_mel mel;
+        memset(&mel, 0, sizeof mel);
+        if (mh_mel_lfm3a(&pcm, p->a.n_mel, &mel, err, errcap) == 0) {
+            rc = vision_lfm3a_encode(p, &mel, out, err, errcap);
+            mh_mel_free(&mel);
+        }
+    } else {
+        snprintf(err, errcap, "unsupported audio tower");
+    }
+    mh_pcm_free(&pcm);
+    if (rc == 0) {
+        out->seconds = mh_now() - t0;
+        if (out->n_slices == 0) {
+            out->n_slices = 1;
+            out->slice_tokens = out->n_tokens;
+            out->slice_grid_h = out->grid_h;
+            out->slice_grid_w = out->grid_w;
+        }
+    }
+    return rc;
 }
 
 void vision_free(mh_vision_out *o)

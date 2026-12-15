@@ -125,6 +125,8 @@ static int ctx_setting;
 /* the vision half and the image it sends: both survive a restart */
 static char mmproj_path[4096];
 static char image_path[4096];
+static char audio_path[4096];
+static char video_path[4096];
 
 typedef struct {
     char *p;
@@ -1258,6 +1260,8 @@ static void *load_thread(void *arg)
                 e.s2 = xstrdup(e2[0] ? e2 : "the vision projector did not open");
         }
         if (image_path[0]) session_set_image(s, image_path);
+        if (audio_path[0]) session_set_audio(s, audio_path);
+        if (video_path[0]) session_set_video(s, video_path);
     } else {
         e.s1 = xstrdup(err[0] ? err : "cannot load that model");
         e.ok = 0;
@@ -1331,6 +1335,46 @@ static void do_send(void)
             U.dirty = 1;
             return;
         }
+        if (strcmp(name, "audio") == 0) {
+            if (!arg[0]) { set_toast("usage: /audio <file.wav>"); return; }
+            if (!session_has_audio(S)) { set_toast("this model has no audio half (mmproj)"); return; }
+            session_set_audio(S, arg);
+            snprintf(audio_path, sizeof audio_path, "%s", arg);
+            edit_set(&composer, "");
+            set_toast("audio attached");
+            snprintf(status_line, sizeof status_line, "audio %.90s", base_name(audio_path));
+            U.dirty = 1;
+            return;
+        }
+        if (strcmp(name, "noaudio") == 0) {
+            session_set_audio(S, NULL);
+            audio_path[0] = 0;
+            edit_set(&composer, "");
+            set_toast("audio off");
+            snprintf(status_line, sizeof status_line, "ready");
+            U.dirty = 1;
+            return;
+        }
+        if (strcmp(name, "video") == 0) {
+            if (!arg[0]) { set_toast("usage: /video <folder|file.y4m|image>"); return; }
+            if (!session_has_vision(S)) { set_toast("this model has no vision half (mmproj)"); return; }
+            session_set_video(S, arg);
+            snprintf(video_path, sizeof video_path, "%s", arg);
+            edit_set(&composer, "");
+            set_toast("video attached");
+            snprintf(status_line, sizeof status_line, "video %.90s", base_name(video_path));
+            U.dirty = 1;
+            return;
+        }
+        if (strcmp(name, "novideo") == 0) {
+            session_set_video(S, NULL);
+            video_path[0] = 0;
+            edit_set(&composer, "");
+            set_toast("video off");
+            snprintf(status_line, sizeof status_line, "ready");
+            U.dirty = 1;
+            return;
+        }
         if (strcmp(name, "mmproj") == 0) {
             if (!arg[0]) { set_toast("usage: /mmproj <file>"); return; }
             char e2[512] = { 0 };
@@ -1341,21 +1385,35 @@ static void do_send(void)
             snprintf(mmproj_path, sizeof mmproj_path, "%s", arg);
             settings_save();
             edit_set(&composer, "");
-            set_toast("vision projector ready");
+            set_toast("projector ready");
             U.dirty = 1;
             return;
         }
-        set_toast("commands: /image <file>   /noimage   /mmproj <file>");
+        set_toast("commands: /image /noimage /audio /noaudio /video /novideo /mmproj <file>");
         return;
     }
 
-    /* an attached image goes where the prompt says <image>; when the message
-     * says nothing, the image comes first */
+    /* each attached asset goes where the prompt says its marker; when the
+     * message says nothing, the markers come first */
     char *text = NULL;
-    if (session_image(S)[0] && !strstr(composer.p, "<image>")) {
-        size_t need = strlen(composer.p) + 16;
-        text = xalloc(need);
-        snprintf(text, need, "<image>%s", composer.p);
+    {
+        const char *m[3] = { "<image>", "<audio>", "<video>" };
+        const char *have[3] = { session_image(S), session_audio(S), session_video(S) };
+        size_t extra = 0;
+        int need[3] = { 0, 0, 0 };
+        for (int i = 0; i < 3; i++) {
+            if (have[i][0] && !strstr(composer.p, m[i])) {
+                need[i] = 1;
+                extra += strlen(m[i]);
+            }
+        }
+        if (extra) {
+            size_t total = strlen(composer.p) + extra + 1;
+            text = xalloc(total);
+            text[0] = 0;
+            for (int i = 0; i < 3; i++) if (need[i]) strcat(text, m[i]);
+            strcat(text, composer.p);
+        }
     }
     chat_add(ROLE_USER, text ? text : composer.p);   /* the reply bubble lands with the first token */
     free(text);

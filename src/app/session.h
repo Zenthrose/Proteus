@@ -82,10 +82,15 @@ int session_render_family(const char *family, const char *system, const mh_msg *
  * be as wide as this model's embedding, or the file is refused. */
 int         session_set_mmproj(mh_session *s, const char *path, char *err, size_t errcap);
 int         session_has_vision(const mh_session *s);
-/* The image the next turn sends. A prompt uses it where it says <image>.
- * NULL or "" clears it. */
+/* The media the next turn sends. A prompt uses an asset where it says
+ * <image>, <audio> or <video>. NULL or "" clears it. */
 void        session_set_image(mh_session *s, const char *path);
 const char *session_image(const mh_session *s);
+int         session_has_audio(const mh_session *s);
+void        session_set_audio(mh_session *s, const char *path);
+const char *session_audio(const mh_session *s);
+void        session_set_video(mh_session *s, const char *path);
+const char *session_video(const mh_session *s);
 /* Largest image side budget in pixels for the vision tower (0 = 768 x 768). */
 void        session_set_max_pixels(mh_session *s, int px);
 int         session_max_pixels(const mh_session *s);

@@ -21,9 +21,10 @@ INFER_SRC := src/infer/fwd_setup.c src/infer/fwd_batch.c \
              src/infer/fwd_layer.c src/infer/fwd_logits.c \
              src/infer/fwd_mla.c src/infer/fwd_moe.c src/infer/fwd_gemma.c \
              src/infer/fwd_lfm.c src/infer/fwd_rope.c src/infer/profile.c
-IMAGE_SRC := src/image/image.c
+IMAGE_SRC := src/image/image.c src/audio/audio.c
 VISION_SRC := src/vision/mmproj.c src/vision/vision.c src/vision/vgemma4.c \
-              src/vision/vkimivl.c src/vision/vlfm3.c src/vision/vlprompt.c
+              src/vision/vkimivl.c src/vision/vlfm3.c src/vision/vlprompt.c \
+              src/vision/vgemma4a.c src/vision/vlfm3a.c src/vision/vlvideo.c
 APP_SRC   := src/app/main.c src/app/selftest.c \
              src/app/session.c src/app/agent.c src/app/jparse.c src/app/toolcheck.c              src/app/agentcheck.c \
              src/app/pathsafe.c src/app/sandbox.c src/app/gui.c src/app/visioncheck.c \

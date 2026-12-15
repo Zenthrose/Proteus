@@ -6,8 +6,9 @@
 # for byte with the one recorded before the change, so that kind of drift shows
 # up here in one line.
 #
-# One entry is an image turn: a fixed picture through LFM3-Omni and its
-# projector, so a change to the tower or to the image markers is caught too.
+# Media entries cover the image, audio and video prompt paths and towers:
+# a fixed picture through LFM3-Omni, speech through both audio towers, and
+# video through the LFM3 and Qwen3VL pair towers.
 #
 # usage: tools/golden.sh [--update]
 #   --update  write today's replies as the new baselines
@@ -125,6 +126,67 @@ else
         fi
     fi
 fi
+
+# one media turn: the tower, the prompt path and the text in one path
+media_entry() {
+    mg_label=$1
+    mg_model=$2
+    mg_mmproj=$3
+    mg_kind=$4
+    mg_asset=$5
+    mg_prompt=$6
+    if [ ! -f "$mg_model" ] || [ ! -f "$mg_mmproj" ]; then
+        echo "  skip   $mg_label (no model or projector)"
+        return 0
+    fi
+    if [ ! -f "$mg_asset" ] && [ ! -d "$mg_asset" ]; then
+        echo "  skip   $mg_label (no $mg_asset)"
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    if ! mg_out=$(taskset -c "$CORES" "$BIN" -m "$mg_model" --mmproj "$mg_mmproj" \
+                    "--$mg_kind" "$mg_asset" -p "$mg_prompt" -n "$GEN" \
+                    --greedy --threads "$THREADS" 2>/dev/null); then
+        echo "  FAIL   $mg_label (the run failed)"
+        fails=$((fails + 1))
+        return 0
+    fi
+    nrun=$((nrun + 1))
+    mg_gold=$DIR/$mg_label.txt
+    if [ "$UPDATE" -eq 1 ]; then
+        printf '%s\n' "$mg_out" > "$mg_gold"
+        echo "  write  $mg_label"
+        return 0
+    fi
+    if [ ! -f "$mg_gold" ]; then
+        echo "  FAIL   $mg_label (no baseline: $mg_gold; run with --update)"
+        fails=$((fails + 1))
+        return 0
+    fi
+    printf '%s\n' "$mg_out" > "$tmp/out"
+    if cmp -s "$tmp/out" "$mg_gold"; then
+        echo "  pass   $mg_label"
+    else
+        echo "  FAIL   $mg_label (the reply changed)"
+        diff -u "$mg_gold" "$tmp/out" | sed -n '1,12p' | sed 's/^/         /'
+        fails=$((fails + 1))
+    fi
+}
+
+# audio and video turns: a fixed speech WAV through both audio towers, and a
+# fixed three-frame folder through the pair towers and the video prompt path
+AUDIO=${AUDIO:-$DIR/audio.wav}
+VIDEO=${VIDEO:-$DIR/video}
+APROMPT=${APROMPT:-"Transcribe this speech."}
+VDPROMPT=${VDPROMPT:-"Describe this video in one simple sentence."}
+media_entry gemma-4-E2B-audio Models/gemma-4-E2B_q4_0-it.gguf \
+            Models/gemma-4-E2B-it-mmproj.gguf audio "$AUDIO" "$APROMPT"
+media_entry lfm3-omni-2b-audio Models/LFM3-Omni-2B-F16.gguf \
+            Models/mmproj-LFM3-Omni-2B-F16.gguf audio "$AUDIO" "$APROMPT"
+media_entry lfm3-omni-2b-video Models/LFM3-Omni-2B-F16.gguf \
+            Models/mmproj-LFM3-Omni-2B-F16.gguf video "$VIDEO" "$VDPROMPT"
+media_entry qwen3vl-8B-video Models/Qwen3VL-8B-Instruct-Q4_K_M.gguf \
+            Models/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf video "$VIDEO" "$VDPROMPT"
 
 echo
 if [ "$UPDATE" -eq 1 ]; then

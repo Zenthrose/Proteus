@@ -2943,3 +2943,37 @@ run for the same reason; it now prints before the pin.
 
 `make check` passes and `tools/golden.sh` matches 9 of 9, the vision models
 included.
+
+
+### 9ak. Audio and video input (15 December)
+
+The multimodal path now takes WAV audio and video frames (a folder of images,
+8-bit 420 `.y4m`, or one image as a one-frame video). The code is native C in
+`src/audio` and `src/vision`; no third-party library is used. Audio is decoded,
+mixed to mono, resampled to 16 kHz with a windowed-sinc filter, then goes through
+one of two mel frontends (`gemma4a` or `lfm3a`). The `gemma4a` and `lfm3a`
+towers are Conformer and LFM2-style encoders. Video pairs frames for
+`qwen3vl_merger` and `lfm3vl`; `gemma4v` and `kimivl` encode each frame.
+
+Checks on temporary files (`sine16.wav`, 1.5 s 440 Hz 16 kHz, and three 256x256
+frames, with `--visioncheck`):
+
+| tower | input | rows | time | result |
+| --- | --- | --- | --- | --- |
+| gemma4a | 1.5 s sine | 38 | 0.2 s | finite, same on two runs |
+| lfm3a | 1.5 s sine | 19 | 0.1 s | finite, same on two runs |
+| gemma4v | 3 frames | 108 (3 slices) | 4.8 s | finite, same on two runs |
+| lfm3vl | 3 frames / 3-frame y4m | 128 (2 slices) | 3.2 s | finite, same on two runs |
+| qwen3vl_merger | 3 frames | 128 (2 slices, 3 deepstack) | 7.7 s | finite, same on two runs |
+| kimivl | 3 frames | 300 (3 slices) | 30.0 s | finite, same on two runs |
+
+End-to-end (`--greedy`): LFM3-Omni on the test tone says it is a single sustained
+musical note; on the frames it describes a minimalist animation. Gemma-4-E2B and
+LFM3-Omni both answer an audio prompt without an error, and Qwen3VL and Gemma-4
+answer a video prompt. The image path is unchanged: `tools/golden.sh` matches 9 of
+9, and `make check` passes, now including WAV resample, both mel frontends, Y4M
+and frame-folder checks.
+
+One deviation from llama.cpp: the video path uses the image minimum target area
+(65536 pixels) so a small frame is not enlarged to its video minimum (4096),
+keeping the still-image path bit-identical.

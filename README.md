@@ -68,10 +68,10 @@ Read the line before you allow it: a page or a note can talk the model into a
 call, and this dialog is what stops it.
 
 `--chat` reads one line a turn from the input and prints the reply. The session
-keeps the conversation, so the next line continues it. It takes `--image` too:
-every line is sent with that image, and a line without `<image>` gets the image
-first. The image is encoded again at every turn, so each turn costs the extra
-seconds of one image pass.
+keeps the conversation, so the next line continues it. It takes `--image`,
+`--audio` and `--video` too: every line is sent with those assets, and a line
+without the matching markers gets them first. The assets are encoded again at
+every turn, so each turn costs the extra seconds of one tower pass.
 
 The tools open a regular file only: a fifo, a socket or a device is refused, so
 an unusual file in the project cannot stall the loop. `run_command` starts only
@@ -181,30 +181,49 @@ model now streams on this laptop because it is over half of the plan, which
 costs it decode speed. `--mem <mib>` raises the plan when the machine has room,
 and a raised plan is what lets that file stay whole.
 
-## Images (vision-language models)
+## Images, audio and video (multimodal models)
 
-A vision-language model is two files: the text model, and its mmproj with the
-vision half. Give both, and put `<image>` where the image belongs:
+A multimodal model is two files: the text model, and its mmproj with the vision
+and/or audio half. Give both, and put `<image>`, `<audio>` or `<video>` where
+the asset belongs:
 
     ./proteus -m Models/Qwen3VL-8B-Instruct-Q4_K_M.gguf \
         --mmproj Models/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf \
         --image photo.jpg -p "<image> what is in this picture?" -n 128
+    ./proteus -m Models/LFM3-Omni-2B-Q8_0.gguf \
+        --mmproj Models/mmproj-LFM3-Omni-2B-F16.gguf \
+        --audio talk.wav -p "Transcribe this audio." -n 128
 
-Without a `<image>` marker the image comes first. Every marker in the prompt
-shows the same image, so a chat history keeps it after the turn. `--max-pixels`
-caps the size sent to the tower (default 589824, near 768x768); a larger image
-takes longer.
+One asset of each kind can be attached in a turn. A marker without an asset is
+an error, and an attached asset without its marker gets the marker first. Every
+marker in the prompt uses the same asset, so a chat history keeps it after the
+turn. `--max-pixels` caps the size sent to the vision tower (default 589824,
+near 768x768) for each image or video frame; a larger image takes longer.
 
-A projector must match its text model. Four types run: `qwen3vl_merger`,
-`gemma4v`, `kimivl` and `lfm3vl`. The gemma file also holds a `gemma4a` audio
-tower, and the LFM3-Omni file an `lfm3a` audio tower and a speech decoder; none
-of them is run. Any other type is refused with a message that names it.
+Audio is a WAV file: PCM 8/16/24/32-bit or float 32/64-bit, any channel count
+and sample rate. It is mixed to mono and resampled to 16 kHz in this tree. The
+two audio towers have their own mel frontends: `gemma4a` (128 bins, HTK mel,
+natural log, 30 s chunks) and `lfm3a` (128 bins, Slaney mel, log10, floored).
+The LFM3-Omni file also holds a speech decoder; it is not run.
 
-In the window, type `/mmproj <file>` and `/image <file>`, then a message. A
-message without `<image>` gets the image first. Both paths are written to
-`gui.conf`, so the next start has them again; `/noimage` clears the image.
+Video is a folder of images (sorted by name), an 8-bit 4:2:0 `.y4m` file, or one
+image as a one-frame video. Frames are resized to one common target size from
+the first frame. `qwen3vl_merger` and `lfm3vl` pair frames in twos and put the
+two temporal patches on two frames; an odd last frame is paired with itself.
+`gemma4v` and `kimivl` encode each frame on its own. `gemma4v` uses its image
+blocks for video, so the model sees image tokens, not video tokens.
 
-What runs: three towers.
+A projector must match its text model. The vision towers are
+`qwen3vl_merger`, `gemma4v`, `kimivl` and `lfm3vl`; the audio towers are
+`gemma4a` and `lfm3a`. Any other type is refused with a message that names it.
+
+In the window, type `/mmproj <file>` and `/image <file>`, `/audio <file>` or
+`/video <path>`, then a message. A message without markers gets the attached
+assets first. `/noimage`, `/noaudio` and `/novideo` clear them. The projector and
+image paths are written to `gui.conf`; audio and video stay attached for the
+window session.
+
+What runs: four vision towers and two audio towers.
 
 - `qwen3vl_merger`: the patch embedding (the two temporal halves of the conv3d,
   summed for one still image), the learned position grid read with bilinear
@@ -234,6 +253,15 @@ What runs: three towers.
   norm, a 2x2 merge in raster order and two matvecs with a gelu between. The
   marker tokens are `<|vision_start|>`, `<|image|>` and `<|vision_end|>`, and
   the image rows take plain 1D positions.
+- `gemma4a` (audio): the two conv stacks, the input projection, 12 Conformer
+  blocks (feed forward, attention with relative position softmax and clamp,
+  convolution module) with the stored clamp limits, then the projection to text
+  width. The marker tokens are `<|audio>` and `<audio|>`, and the rows take
+  plain 1D positions.
+- `lfm3a` (audio): the conv frontend, 14 convolution blocks and 3 attention
+  blocks, the final layer norm and the mlp into text width. The marker tokens
+  are `<|vision_start|>`, `<|audio|>` and `<|vision_end|>`, and the rows take
+  plain 1D positions.
 
 
 
@@ -406,9 +434,10 @@ of any size runs on one tile: the tile kernels take a tail of their own width.
   backslashes, an old file with one `tools` line, and values out of range. It
   needs no display.
 
-`--visioncheck <mmproj file> --image <file>` runs the tower twice on one image
-and prints the shape and a few row values, for a comparison with a reference
-implementation. It needs the model file, so it is not part of `make check`.
+`--visioncheck <mmproj file>` runs the tower twice on `--image <file>`,
+`--audio <file>` or `--video <path>` and prints the shape and a few row values,
+for a comparison with a reference implementation. It needs the model file, so it
+is not part of `make check`.
 
 `tools/ref_vision.py` is that reference: a float64 numpy tower for `gemma4v` and
 `kimivl` that reads its weights straight out of the projector file. Give it the
@@ -430,10 +459,12 @@ Both towers agree with the reference to about 1e-6 relative.
 
 `tools/golden.sh` (or `make golden`) sends one fixed prompt to every model,
 greedy, on 4 threads, and compares the reply with `bench/golden/<model>.txt`.
-One entry is an image turn: `bench/golden/vision.png` through LFM3-Omni and its
-projector, so a change to the tower or the image markers is caught as well.
-A kernel, rope or loader change that alters the text fails here even when every
-internal check still agrees. The baselines belong to one machine and backend;
+Media entries cover the towers and prompt paths: `bench/golden/vision.png`
+through LFM3-Omni and its projector for images; `bench/golden/audio.wav`
+through gemma-4-E2B and LFM3-Omni for both audio towers; and the three-frame
+folder `bench/golden/video/` through LFM3-Omni and Qwen3VL for video. All 13
+entries must match the baseline. A change to a tower, a marker or the prompt
+path fails here even when every internal check still agrees. The baselines belong to one machine and backend;
 `--update` rewrites them after an intended change, and the diff is the record.
 
 `tools/llamacmp.sh [model.gguf]` sends the same prompt to proteus and to the
@@ -515,7 +546,8 @@ measuring a change, and §8 before repeating an idea that was already dropped.
     src/model    GGUF, tokenizer, sampler, streaming weight store
     src/infer    forward pass: llama, gemma, latent attention, experts
     src/image    PNG, JPEG, BMP, PPM decoding and resize, no library
-    src/vision   mmproj reader, the image tower, the image prompt
+    src/audio    WAV decode, resample to 16 kHz, gemma4a and lfm3a mel frontends
+    src/vision   mmproj reader, vision and audio towers, video frames, prompt
     src/app      main, session, agent, GUI, the checks
 
 ## Limits
@@ -530,6 +562,8 @@ measuring a change, and §8 before repeating an idea that was already dropped.
   message when its own cache would pass the ceiling. A forward that stops after
   such a message leaves a short reply and exit code 0.
 - Writes and commands are on by default and are not confirmed.
-- One image per turn. Three towers run (`qwen3vl_merger`, `gemma4v`,
-  `kimivl`); any other projector type is refused with a message. Video and audio
-  are not read.
+- One asset of each kind per turn (one image, one audio file, one video). The
+  visual towers run on video frames, and `gemma4v` expands each frame into
+  image blocks because its file has no video marker tokens. LFM3-Omni speech
+  generation (`lfm3a_gen`) is not run. Any other projector type is refused with
+  a message that names it.

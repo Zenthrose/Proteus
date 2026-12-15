@@ -57,6 +57,8 @@ struct mh_session {
     int has_mm;
     int max_pixels;
     char image[1024];
+    char audio[1024];
+    char video[1024];
     int rpos;                 /* rope position of the next decoded token */
 
     pthread_mutex_t gen_mu;   /* one turn at a time */
@@ -120,8 +122,17 @@ int session_threads(const mh_session *s) { return s ? ws_threads(&s->ws) : 0; }
 int session_busy(const mh_session *s) { return s && s->busy; }
 void session_cancel(mh_session *s) { if (s) s->cancel = 1; }
 
-int session_has_vision(const mh_session *s) { return s && s->has_mm; }
+int session_has_vision(const mh_session *s)
+{
+    return s && s->has_mm && s->mm.type != MH_MMPROJ_NONE;
+}
+int session_has_audio(const mh_session *s)
+{
+    return s && s->has_mm && s->mm.atype != MH_MMPROJ_AUDIO_NONE;
+}
 const char *session_image(const mh_session *s) { return s ? s->image : ""; }
+const char *session_audio(const mh_session *s) { return s ? s->audio : ""; }
+const char *session_video(const mh_session *s) { return s ? s->video : ""; }
 void session_set_max_pixels(mh_session *s, int px) { if (s) s->max_pixels = px; }
 int session_max_pixels(const mh_session *s) { return s ? s->max_pixels : 0; }
 
@@ -129,6 +140,16 @@ void session_set_image(mh_session *s, const char *path)
 {
     if (!s) return;
     snprintf(s->image, sizeof s->image, "%s", path ? path : "");
+}
+void session_set_audio(mh_session *s, const char *path)
+{
+    if (!s) return;
+    snprintf(s->audio, sizeof s->audio, "%s", path ? path : "");
+}
+void session_set_video(mh_session *s, const char *path)
+{
+    if (!s) return;
+    snprintf(s->video, sizeof s->video, "%s", path ? path : "");
 }
 
 int session_set_mmproj(mh_session *s, const char *path, char *err, size_t errcap)
@@ -693,28 +714,29 @@ int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
     mh_vl_prompt vq;
     memset(&vq, 0, sizeof vq);
     int *prompt_ids = NULL;
-    const int with_img = s->has_mm && s->image[0] != 0;
+    const int with_mm = s->has_mm && (s->image[0] || s->audio[0] || s->video[0]);
     /* --no-bos keeps the prompt exactly as the text tokenizes, so a comparison
      * with another engine starts from the same ids */
     const int add_bos = s->no_bos ? 0 : s->m.g.add_bos;
     int np = 0;
-    if (s->image[0] && !s->has_mm) {
-        snprintf(err, errcap, "an image is set, but no projector is attached; give "
+    if ((s->image[0] || s->audio[0] || s->video[0]) && !s->has_mm) {
+        snprintf(err, errcap, "media is set, but no projector is attached; give "
                               "a projector file (/mmproj <file>)");
         goto out;
     }
-    if (with_img) {
-        /* the image rows come from the tower, once per turn: an image costs a
-         * few seconds, so it is not kept between turns */
+    if (with_mm) {
+        /* the tower rows are made once per turn: they cost seconds, so they are
+         * not kept between turns */
         const double ti = now_s();
-        if (mh_vl_prompt_build(&s->mm, s->tok, prompt, s->image, s->max_pixels,
-                               add_bos, &vq, err, errcap) != 0) {
-            if (err && !err[0]) snprintf(err, errcap, "cannot prepare the image");
+        if (mh_vl_prompt_build(&s->mm, s->tok, prompt, s->image, s->audio, s->video,
+                               s->max_pixels, add_bos, &vq, err, errcap) != 0) {
+            if (err && !err[0]) snprintf(err, errcap, "cannot prepare the media");
             goto out;
         }
         prompt_ids = vq.ids;
         np = vq.n;
-        MH_LOG("image: %s, %d rows, %.1f s", s->image, vq.n_tokens, now_s() - ti);
+        MH_LOG("media: image \"%s\" audio \"%s\" video \"%s\", %d rows, %.1f s",
+               s->image, s->audio, s->video, vq.n_tokens, now_s() - ti);
     } else {
         /* the ids of the part the last prompt already covered are kept */
         np = encode_prompt(s, prompt, add_bos, &prompt_ids);
@@ -740,7 +762,7 @@ int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
      * starts from zero: the image puts new rows in the cache, and they would
      * not match rows left there by an earlier image. */
     int from = 0;
-    if (!with_img) {
+    if (!with_mm) {
         int keep = 0;
         while (keep < np && keep < s->n_ids && s->ids[keep] == prompt_ids[keep]) keep++;
         if (getenv("MH_SESSION_DEBUG")) {
@@ -783,7 +805,7 @@ int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
         mh_fwd_vl v;
         const mh_fwd_vl *vp = NULL;
         const float *dptr[MH_MMPROJ_MAX_DEEP];
-        if (with_img) {
+        if (with_mm) {
             memset(&v, 0, sizeof v);
             v.is_img = vq.is_img + d;
             v.embd = vq.embd + (size_t)d * (size_t)s->c.n_embd;
@@ -805,7 +827,7 @@ int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
         s->pos += k;
     }
     double t_prefill = now_s() - t0;
-    s->rpos = with_img ? vq.next_pos : s->pos;
+    s->rpos = with_mm ? vq.next_pos : s->pos;
 
     mh_sampler smp;
     sampler_init(&smp, s->seed);
@@ -884,7 +906,7 @@ int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
 
 out:
     mh_vl_prompt_free(&vq);
-    if (!with_img) free(prompt_ids);
+    if (!with_mm) free(prompt_ids);
     s->busy = 0;
     pthread_mutex_unlock(&s->gen_mu);
     return rc;

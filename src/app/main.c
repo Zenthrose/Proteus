@@ -28,6 +28,8 @@ typedef struct {
     const char *prompt;
     const char *mmproj;       /* the vision half of a VL model */
     const char *image;        /* image for this turn, where the prompt says <image> */
+    const char *audio;        /* audio (WAV) for this turn, where it says <audio> */
+    const char *video;        /* video (frame folder or .y4m), where it says <video> */
     int max_pixels;           /* size budget for the vision tower */
     const char *isa;
     int n_predict;
@@ -67,7 +69,7 @@ static void usage(void)
         "  --toolcheck         check the tool call parser and the path rules (no model)\n"
         "  --agentcheck        check the tools, k/v growth and compression (no model file)\n"
         "  --guicheck          check the window settings file (no display)\n"
-        "  --visioncheck <mmproj>  run the image tower on --image, print its numbers\n"
+        "  --visioncheck <mmproj>  run a tower on --image, --audio or --video, print numbers\n"
         "  --bench             per backend dot/matvec and per format matvec GB/s\n"
         "  --refcheck <n>      compare the first n layers of -m against the double\n"
         "                      reference, one prompt position at a time\n"
@@ -79,10 +81,13 @@ static void usage(void)
         "  --tokens <text>     print the token ids and the decoded text (tokenizer check)\n"
         "  -m <file.gguf>      model file\n"
         "  -p <text>           prompt for one shot generation\n"
-        "  --mmproj <file>     vision projector (the vision half of a VL model)\n"
+        "  --mmproj <file>     projector (the vision and/or audio half of a VL model)\n"
         "  --image <file>      send this image; the prompt uses it at <image>\n"
         "                      (png, jpeg, bmp, ppm, pgm: %s)\n"
-        "  --max-pixels <n>    size budget for the vision tower (default 589824)\n"
+        "  --audio <file>      send this audio; the prompt uses it at <audio> (wav)\n"
+        "  --video <path>      send this video; the prompt uses it at <video>\n"
+        "                      (folder of frames or 8-bit 420 .y4m; one image is one frame)\n"
+        "  --max-pixels <n>    size budget for the vision tower, per frame (default 589824)\n"
         "  -n <tokens>         tokens to generate (default 64)\n"
         "  --chat              chat from stdin, one line a turn, in the model's own template\n"
         "  --no-bos            do not add the bos token to the prompt, even when the\n"
@@ -154,17 +159,21 @@ static int run_inspect(const char *path)
     }
     printf("  arch:   %s\n", g.arch);
     /* a vision projector is a file of its own: say what the tower would do */
-    if (g.has_vision) {
-        printf("  type:   vision projector (%s)\n",
-               g.mmproj_type[0] ? g.mmproj_type : "no type");
+    if (g.has_vision || g.has_audio) {
+        printf("  type:   projector (vision %s, audio %s)\n",
+               g.has_vision ? (g.mmproj_type[0] ? g.mmproj_type : "no type") : "none",
+               g.has_audio ? (g.audio_type[0] ? g.audio_type : "no type") : "none");
         /* gemma4v pools 3x3 and does not name a merge in the file */
         const unsigned mg = g.vision_merge ? g.vision_merge
                           : g.vision_scale ? g.vision_scale
                           : (strcmp(g.mmproj_type, "gemma4v") == 0 ? 3u : 0u);
-        printf("  vision: %u layers, width %u, ff %u, %u heads, patch %u, merge %u, out %u\n",
-               g.n_layer, g.n_embd, g.n_ff, g.n_head, g.vision_patch, mg, g.vision_proj_dim);
+        if (g.has_vision)
+            printf("  vision: %u layers, width %u, ff %u, %u heads, patch %u, merge %u, out %u\n",
+                   g.n_layer, g.n_embd, g.n_ff, g.n_head, g.vision_patch, mg, g.vision_proj_dim);
         if (g.has_audio)
-            printf("  audio:  this file also holds an audio tower, which this build does not run\n");
+            printf("  audio:  %u layers, width %u, ff %u, %u heads/%u kv, %u mel bins, out %u\n",
+                   g.audio_layer, g.audio_embd, g.audio_ff, g.audio_head, g.audio_head_kv,
+                   g.audio_n_mel, g.audio_proj_dim);
         gguf_free(&g);
         mh_mmproj p;
         char e2[512] = { 0 };
@@ -172,8 +181,10 @@ static int run_inspect(const char *path)
             printf("  can run: no: %s\n", e2);
             return 1;
         }
-        printf("  can run: yes, as the vision half of a model (rows %d wide, %d deepstack)\n",
-               p.out_dim, p.n_deep);
+        printf("  can run: yes, as the media half of a model (rows %d wide, %d deepstack, "
+               "vision %s, audio %s)\n",
+               p.out_dim, p.n_deep, p.type_name ? p.type_name : "none",
+               p.atype_name ? p.atype_name : "none");
         mmproj_close(&p);
         return 0;
     }
@@ -590,6 +601,31 @@ static void session_opts_from(const opts_t *o, mh_session_opts *so)
     so->seed = o->seed;
 }
 
+/* Put a marker for each attached asset at the front when the text has none.
+ * An asset stays attached for every turn. Returns a new string, or NULL when
+ * the line needs no change. */
+static char *media_prefix(const char *text, const char *image, const char *audio,
+                          const char *video)
+{
+    const char *m[3] = { "<image>", "<audio>", "<video>" };
+    const char *have[3] = { image, audio, video };
+    const char *add[3] = { NULL, NULL, NULL };
+    size_t extra = 0;
+    for (int i = 0; i < 3; i++) {
+        if (have[i] && have[i][0] && !strstr(text, m[i])) {
+            add[i] = m[i];
+            extra += strlen(m[i]);
+        }
+    }
+    if (!extra) return NULL;
+    char *out = mh_alloc(strlen(text) + extra + 1);
+    if (!out) return NULL;
+    out[0] = 0;
+    for (int i = 0; i < 3; i++) if (add[i]) strcat(out, add[i]);
+    strcat(out, text);
+    return out;
+}
+
 /* --- --chat: one templated turn per line -----------------------------------
  *
  * The plain loop further down sends the typed line as a completion and lets the
@@ -614,8 +650,10 @@ static int run_chat_cli(opts_t *o)
         return 1;
     }
     session_set_max_pixels(s, o->max_pixels);
-    /* a chat with --image shows that image every turn, the way the window does */
+    /* a chat with media shows it every turn, the way the window does */
     if (o->image) session_set_image(s, o->image);
+    if (o->audio) session_set_audio(s, o->audio);
+    if (o->video) session_set_video(s, o->video);
 
     enum { CHAT_MSGS = 40 };
     mh_msg msgs[CHAT_MSGS];
@@ -651,14 +689,8 @@ static int run_chat_cli(opts_t *o)
         }
         /* an image goes where the line says <image>; without a marker it comes
          * first, as it does in the one shot path */
-        char *u;
-        if (o->image && !strstr(line, MH_VL_MARKER)) {
-            const size_t ul = l + strlen(MH_VL_MARKER) + 1;
-            u = mh_alloc(ul);
-            if (u) snprintf(u, ul, MH_VL_MARKER "%s", line);
-        } else {
-            u = strdup(line);
-        }
+        char *u = media_prefix(line, o->image, o->audio, o->video);
+        if (!u) u = strdup(line);
         if (!u) { MH_ERR("out of memory"); rc = 1; break; }
         own[n] = u;
         msgs[n].role = "user";
@@ -711,8 +743,8 @@ static int run_chat_cli(opts_t *o)
 static int run_image_cli(opts_t *o)
 {
     if (!o->mmproj) {
-        MH_ERR("--image needs --mmproj <file>: this build runs a separate projector file, not a\n"
-               "        tower inside the model file");
+        MH_ERR("--image, --audio and --video need --mmproj <file>: this build runs a separate\n"
+               "        projector file, not a tower inside the model file");
         return 2;
     }
     char err[512] = { 0 };
@@ -730,17 +762,25 @@ static int run_image_cli(opts_t *o)
     }
     session_set_max_pixels(s, o->max_pixels);
     session_set_image(s, o->image);
+    session_set_audio(s, o->audio);
+    session_set_video(s, o->video);
 
-    const char *text = o->prompt ? o->prompt : "Describe the image.";
-    char *user = mh_alloc(strlen(text) + 16);
+    const int n_media = (o->image ? 1 : 0) + (o->audio ? 1 : 0) + (o->video ? 1 : 0);
+    const char *def = n_media > 1 ? "Describe the media."
+                    : o->audio ? "Describe the audio."
+                    : o->video ? "Describe the video." : "Describe the image.";
+    const char *text = o->prompt ? o->prompt : def;
+    /* each asset goes where the prompt says its marker; when it says nothing,
+     * the marker comes first */
+    char *user = media_prefix(text, o->image, o->audio, o->video);
+    if (!user) {
+        user = mh_alloc(strlen(text) + 1);
+        if (user) snprintf(user, strlen(text) + 1, "%s", text);
+    }
     if (!user) {
         session_close(s);
         return 1;
     }
-    /* the image goes where the prompt says <image>; when it says nothing, the
-     * image comes first */
-    if (strstr(text, MH_VL_MARKER)) snprintf(user, strlen(text) + 16, "%s", text);
-    else snprintf(user, strlen(text) + 16, MH_VL_MARKER "%s", text);
 
     const size_t pcap = 1 << 20;
     char *prompt = mh_alloc(pcap);
@@ -966,6 +1006,8 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--tokens") == 0 && i + 1 < argc) { mode = 5; o.prompt = argv[++i]; }
         else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) o.mmproj = argv[++i];
         else if (strcmp(a, "--image") == 0 && i + 1 < argc) o.image = argv[++i];
+        else if (strcmp(a, "--audio") == 0 && i + 1 < argc) o.audio = argv[++i];
+        else if (strcmp(a, "--video") == 0 && i + 1 < argc) o.video = argv[++i];
         else if (strcmp(a, "--max-pixels") == 0 && i + 1 < argc) o.max_pixels = atoi(argv[++i]);
         else if (strcmp(a, "--isa") == 0 && i + 1 < argc) o.isa = argv[++i];
         else if (strcmp(a, "-m") == 0 && i + 1 < argc) o.model = argv[++i];
@@ -1065,7 +1107,7 @@ int main(int argc, char **argv)
     if (mode == 10) return run_toolcheck() ? 1 : 0;
     if (mode == 12) return run_agentcheck() ? 1 : 0;
     if (mode == 15) return run_guicheck() ? 1 : 0;
-    if (mode == 13) return run_visioncheck(o.model, o.image, o.max_pixels) ? 1 : 0;
+    if (mode == 13) return run_visioncheck(o.model, o.image, o.audio, o.video, o.max_pixels) ? 1 : 0;
     if (mode == 2) return run_selftest_model() ? 1 : 0;
     if (mode == 3) return run_bench();
     if (mode == 7) {
@@ -1117,8 +1159,8 @@ int main(int argc, char **argv)
     }
 
     if (!o.model) { usage(); return 2; }
-    /* --chat reads its own lines, so it keeps the turn loop even with --image */
-    if (o.image && !o.chat) return run_image_cli(&o);
+    /* --chat reads its own lines, so it keeps the turn loop even with media */
+    if ((o.image || o.audio || o.video) && !o.chat) return run_image_cli(&o);
     if (o.chat) return run_chat_cli(&o);
     return run_infer(&o);
 }
