@@ -26,6 +26,7 @@ enum { MH_OP_QKV, MH_OP_ATTN_OUT, MH_OP_FFN_GATE_UP, MH_OP_FFN_DOWN,
        MH_OP_LOGITS, MH_OP_OTHER, MH_OP_N };
 extern int    mh_logits_all;   /* A/B: output matvec for every row of a slice */
 extern int    mh_op_on;
+extern int    mh_diag_on;      /* --diag: time tokenizer, sampling and I/O */
 extern double mh_op_sec[MH_OP_N];
 extern double mh_attn_sec;   /* time in the attention block, not a matvec */
 extern double mh_layer_sec;  /* whole layer bodies, matvecs and glue together */

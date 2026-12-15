@@ -1,0 +1,7 @@
+# streamed models re-benchmark, 2026-12-15 16:43-16:50, adaptive-residency build
+# cores 0-11, threads 8, greedy, same prompt as tools/models.sh, one -n 0 and one -n 32 run per model, --diag, decode 32 tokens
+model	file	prompt_tokens	prefill_s_wall	prefill_tok_s_kernel	prefill_tok_s_wall	decode_tok_s	ms_per_token	rss_mib	kernel_s	disk_wait_s	other_s	disk_gbs	resident_pct	cache_pct	disk_pct	cache_hits	cache_misses	adaptive_resident	adaptive_held_mib	adaptive_budget_mib	adapt_promoted	adapt_demoted	ctx_tokens
+qwen3vl-8B	Models/Qwen3VL-8B-Instruct-Q4_K_M.gguf	41	4.44	9.65	9.23	5.136	194.7	5127.7	10.070	0.079	0.512	1.87	90	9	0	1028	30	5	135	148	5	0	15360
+kimi-vl-a3b	Models/Kimi-VL-A3B-Thinking-2506.i1-Q4_K_M.gguf	40	4.73	12.66	8.46	2.912	343.4	6556.9	8.666	1.673	5.354	1.72	87	0	13	0	1027	0	3323	3324	0	0	99840
+qwen2.5-14B	Models/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf	41	6.48	7.19	6.33	0.412	2424.4	6371.6	37.783	44.164	2.092	1.60	45	2	52	544	7913	3	114	129	3	0	11520
+devstral-24B	Models/mistralai_Devstral-Small-2505-Q4_K_M.gguf	42	15.72	2.89	2.67	0.192	5215.3	6678.6	89.603	90.524	2.466	0.77	29	0	71	0	7792	1	90	168	1	0	13568

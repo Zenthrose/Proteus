@@ -7,70 +7,105 @@ one table.
 
 ## Current state (15 December)
 
-Every model was measured again on 15 December, 15:51, with `tools/models.sh`:
-one run each, one model at a time, 8 threads on cores 0-11, greedy, 32 tokens of
-decode. The prompt is the same sentence (42 tokens for 1.3B and Devstral, 41 for
-Gemma 4 E2B, Qwen3VL-8B and Qwen2.5-14B, 40 for Kimi-VL A3B, 39 for the two LFM3
-rows). Raw rows: `bench/models-2026-12-15.tsv`. Two prefill columns, because the
-two clocks answer different questions. The kernel clock is the prompt work from
-a separate `-n 0` run; on a streamed file it also holds the disk read that
-overlaps the work. The wall clock is the whole `-n 0` run from `tools/models.sh`,
-so it also holds the model open, the memory plan, the resident copy and the
-first read, and it is what a user waits for. The llama.app reference in §9 is
-still the 13-14 December run; llama.cpp was not re-run today, so compare rows
-inside this table. Full table and limits: §9. What failed: §8 and Appendix A.
-The image towers have their own table in §9aj.
+The resident rows (1.3B, Gemma 4 E2B and the two LFM3 files) are from the
+15 December 15:51 `tools/models.sh` run. The four streamed rows were measured
+again on 15 December, 16:43-16:50, one model at a time on the adaptive-residency
+build, with the same knobs and prompt plus `--diag`: one run each, 8 threads on
+cores 0-11, greedy, 32 tokens of decode, one `-n 0` run for prefill and one
+`-n 32` run for decode. The prompt is the same sentence (42 tokens for 1.3B and
+Devstral, 41 for Gemma 4 E2B, Qwen3VL-8B and Qwen2.5-14B, 40 for Kimi-VL A3B, 39
+for the two LFM3 rows). Raw rows: `bench/models-2026-12-15.tsv` for the resident
+rows and `bench/models-2026-12-15-streamed-diag.tsv` for the streamed rows and
+`--diag` fields. Two prefill columns, because the two clocks answer different
+questions. The kernel clock is the prompt compute from the separate `-n 0` run;
+on a streamed file it overlaps the disk read, whose wait is separate. The wall
+clock is the `-n 0` status time and includes tokenization and time outside the
+kernel and disk wait. The llama.app reference in §9 is still the 13-14 December
+run; llama.cpp was not re-run today, so compare rows inside this table. Full
+table and limits: §9. What failed: §8 and Appendix A. The image towers have
+their own table in §9aj.
 
 | model | how held | prefill tok/s (kernel) | prefill tok/s (wall) | decode tok/s | ms/token | RSS | what limits it |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1.3B | resident | 114 | 39.6 | 26.5 | 38 | 2.0 GiB | kernel |
 | Gemma 4 E2B | resident | 55.4 | 39.0 | 12.8 | 78 | 3.5 GiB | kernel |
-| Qwen3VL-8B | streamed, partial resident | 9.7 | 8.1 | 2.6 | 386 | 4.9 GiB | disk; selected tensors stay in RAM |
-| Kimi-VL A3B | streamed, partial resident, direct cold | 14.4 | 9.0 | 3.0 | 333 | 3.0 GiB | disk; cold page cache |
-| Qwen2.5-14B | streamed, partial resident | 5.3 | 5.2 | 0.41 | 2415 | 6.2 GiB | disk; selected tensors stay in RAM |
-| Devstral-24B | streamed, partial resident | 1.9 | 2.2 | 0.23 | 4260 | 6.6 GiB | disk; selected tensors stay in RAM |
+| Qwen3VL-8B | streamed, partial resident, adaptive | 9.6 | 9.2 | 5.1 | 195 | 5.0 GiB | kernel; 90% of weight bytes from RAM, disk wait 0.08 s |
+| Kimi-VL A3B | streamed, partial resident, direct cold | 12.7 | 8.5 | 2.9 | 343 | 6.4 GiB | kernel and hot-slice copies; disk wait 11% |
+| Qwen2.5-14B | streamed, partial resident, adaptive | 7.2 | 6.3 | 0.41 | 2424 | 6.2 GiB | disk wait 53%, kernel 45% |
+| Devstral-24B | streamed, partial resident, adaptive | 2.9 | 2.7 | 0.19 | 5215 | 6.5 GiB | disk wait 50%, kernel 49% |
 | LFM3-Omni 2B Q8_0 | resident | 37.5 | 41.5 | 15.5 | 65 | 2.0 GiB | kernel |
 | LFM3-Omni 2B F16 | resident | 16.4 | 21.3 | 5.4 | 184 | 3.5 GiB | kernel |
 
 What moved since 14 December:
 
-* **The three streamed dense files now keep selected resident tensors.** RSS
-  rises from 1961 to 4977 MiB on the 8B, 2002 to 6365 MiB on the 14B and 2216
-  to 6731 MiB on the 24B. Decode goes from 0.76 to 2.59 tok/s on the 8B (3.4x),
-  0.33 to 0.41 on the 14B (+24%) and 0.20 to 0.23 on the 24B (+15%). The wall
-  prefill also pays to fill those tensors at start-up: 5.7 to 8.1 tok/s on the
-  8B, 5.1 to 5.2 on the 14B, 2.1 to 2.2 on the 24B. The kernel prefill stays
-  close: 9.2 to 9.7, 4.9 to 5.3, and 1.9 to 1.9 tok/s.
+* **The three streamed dense files were re-measured on the adaptive build at
+  16:43-16:50 (one run each).** Decode is 5.14 tok/s on the 8B (0.76 on
+  14 December, 2.59 at 15:51), 0.41 on the 14B (0.33 on 14 December, 0.41 at
+  15:51) and 0.19 on the 24B (0.20 on 14 December, 0.23 at 15:51). Prefill is
+  9.6 kernel / 9.2 wall tok/s on the 8B, 7.2 / 6.3 on the 14B and 2.9 / 2.7 on
+  the 24B. RSS is 5.0 GiB, 6.2 GiB and 6.5 GiB. Adaptive residency promoted 5,
+  3 and 1 dense tensors (135, 114 and 90 MiB held) with no demotions.
 * **Gemma 4 E2B decode rose from 8.9 to 12.8 tok/s** (+43%) and its time per
   token fell from 112 to 78 ms, while prefill stayed level at 55.4 kernel and
   39.0 wall tok/s. The 1.3B moved slightly up to 26.5 decode, 114 kernel and 39.6
   wall prefill tok/s (26.2, 108 and 37.5 on 14 December). The LFM3 files stayed
   close: Q8_0 15.5 decode and 41.5 wall prefill, F16 5.4 decode and 21.3 wall
   prefill.
-* **Kimi is a cold direct read this time, not a warm buffered one.** Its file did
-  not stay in the page cache after the earlier models in the run, so the TSV row
-  records `direct` and `cold`; decode is 3.0 tok/s at 333 ms per token against
-  7.2 tok/s on the warm buffered run on 14 December. Kernel prefill rose from
-  12.9 to 14.4 tok/s. Partial resident tensors give 3.0 tok/s even on this cold
-  direct read, but the page cache still decides much of this row: the warm
-  buffered run on 14 December reached 7.2 tok/s.
-* **The 8B now reaches 2.6 tok/s with the default plan** instead of 0.76. The
-  file still streams; §9's `--mem 11000` resident run (3.24 decode, 22.3 kernel
-  prefill) is an older measurement and is not a row in this table. The default
-  plan keeps 4.9 GiB of RSS and leaves the rest of the file on disk.
+* **Kimi-VL A3B was re-measured as a cold direct read at 2.9 tok/s (343 ms per
+  token).** Its file was 0% in page cache at open (`direct`, `cold`). Prefill is
+  12.7 kernel / 8.5 wall tok/s and RSS is 6.4 GiB. Its routed-expert slices
+  filled 3323 MiB of the 3324 MiB hot budget; kernel is 55% of the 32-token run,
+  disk wait 11% and `other` 34% (mostly hot-slice copies). The warm buffered run
+  on 14 December reached 7.2 decode tok/s, so the page cache still decides much
+  of this row.
+* **The 8B default plan is now kernel-bound in the 32-token run.** It serves
+  90% of weight bytes from RAM and 9% from cache, with only 0.69 GiB from disk
+  and 0.08 s of disk wait. The file still streams and RSS is 5.0 GiB. §9's
+  `--mem 11000` resident run (3.24 decode, 22.3 kernel prefill) is an older
+  measurement and is not a row in this table.
 
 How to read this table:
 
 * The kernel column is the prompt compute clock, useful for kernel changes. The
-  wall column includes start-up, so a short prompt on a small model is mostly
-  start-up: the 1.3B needs 0.37 s of kernel inside a 1.06 s run.
+  wall column is the `-n 0` status time and also holds tokenization and work
+  outside the kernel and disk wait, so a short prompt on a small model spends
+  most of that time outside the kernel: the 1.3B needs 0.37 s of kernel inside
+  a 1.06 s run.
 * The streamed rows still read the part of the file that is not resident on
-  every token, and their kernel clock includes the read that overlaps the
-  compute. For Kimi the 15 December run had 4.09 s of disk io, 2.78 s of kernel
-  and 1.44 s of disk wait inside a 4.41 s `-n 0` run.
+  every token, or keep hot slices in RAM. The `--diag` table below splits the
+  32-token run into kernel, disk wait and other time. In the new 8B run, disk
+  wait is 0.08 s; the 14B and 24B spent 53% and 50% in disk wait. For Kimi the
+  `-n 0` run had 4.06 s of disk io, 3.16 s of kernel and 1.35 s of disk wait
+  inside a 4.73 s run.
 * The two LFM3 files are fully resident; their rates are kernel-bound. The F16
   row keeps 3.5 GiB of RSS, all 39 prompt tokens are handled from memory, and
   prefill is 21.3 tok/s on the wall clock.
+
+### Streaming diagnostics (`--diag`, 15 December 16:43-16:50)
+
+The four streamed rows above were run with `--diag`, one model at a time, cores
+0-11, 8 threads, greedy, the same prompt, one `-n 0` run and one `-n 32` run
+per model. All four files used `O_DIRECT` and were 0% in page cache at open.
+The shares are from the 32-token status line; prefill columns are from the
+`-n 0` run.
+
+| model | prompt tokens | prefill s (`-n 0`) | prefill tok/s (kernel / wall) | decode tok/s | ms/token | kernel / disk wait / other | resident / cache / disk bytes | disk GB/s | cache hit / miss | adaptive promoted (held / budget) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen3VL-8B | 41 | 4.44 | 9.6 / 9.2 | 5.14 | 195 | 94% / 1% / 5% | 90% / 9% / 0% | 1.87 | 1028 / 30 | 5 (135 / 148 MiB) |
+| Kimi-VL A3B | 40 | 4.73 | 12.7 / 8.5 | 2.91 | 343 | 55% / 11% / 34% | 87% / 0% / 13% | 1.72 | 0 / 1027 | 0 (3323 / 3324 MiB hot slices) |
+| Qwen2.5-14B | 41 | 6.48 | 7.2 / 6.3 | 0.41 | 2424 | 45% / 53% / 2% | 45% / 2% / 52% | 1.60 | 544 / 7913 | 3 (114 / 129 MiB) |
+| Devstral-24B | 42 | 15.72 | 2.9 / 2.7 | 0.19 | 5215 | 49% / 50% / 1% | 29% / 0% / 71% | 0.77 | 0 / 7792 | 1 (90 / 168 MiB) |
+
+`disk GB/s` is the status line's bytes over read time; that read time is summed
+over overlapped read jobs and can exceed wall time. `other` includes tokenize,
+sampling and time outside the kernel and disk wait. For Kimi it includes the
+copies into the hot-expert budget, and the 3323 MiB in the last column is routed
+expert slices rather than adaptive whole tensors. Dense models promoted tensors
+after two uses with real wait, capped at 128 MiB of copies per pass; no tensor
+was demoted in these short runs. The default context fit was 15360 tokens on the
+8B, 99840 on Kimi, 11520 on the 14B and 13568 on the 24B, with the default k/v
+reservation capped at a quarter of the plan. Raw rows and fields:
+`bench/models-2026-12-15-streamed-diag.tsv`.
 
 ## 1. Setup
 

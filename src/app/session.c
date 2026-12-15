@@ -580,7 +580,6 @@ mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
         session_close(s);
         return NULL;
     }
-    ws_plan_model(&s->ws, &s->m.g);
     /* the profile line names the cpu count from the affinity mask, so it goes
      * out before ws_set_threads pins the caller to one cpu */
     {
@@ -589,7 +588,6 @@ mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
         MH_LOG("%s", prof);
     }
     ws_set_threads(&s->ws, (o && o->threads > 0) ? o->threads : mh_profile_threads(&s->m));
-    mh_mem_plan_report();   /* one line: the total and the three shares */
     mh_set_i8_tilet(mh_profile_tile_tokens(&s->m));
     mh_set_i8_lv2(mh_profile_i8_level2(&s->m));
     ws_set_pool_min(mh_profile_pool_min(&s->m));
@@ -617,6 +615,27 @@ mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
                (int)s->m.g.n_ctx, (double)allowed / 1048576.0,
                (double)mh_kv_bytes_per_token_mode(&s->m, 1) / 1024.0);
     }
+    size_t kv_need = 0;
+    const size_t plan_total = mh_mem_plan_total();
+    if (o && o->n_ctx > 0) {
+        /* an explicit context is a known reservation before residency is picked */
+        kv_need = mh_kv_bytes_per_token_ctx(&s->m, kvq8, nc) * (size_t)nc;
+        if (plan_total && kv_need > plan_total) kv_need = plan_total;
+    } else {
+        /* Default context: reserve up to a quarter of the plan for k/v. The
+         * model's own limit can exceed the machine many times over; reserving
+         * all of it would leave nothing for selective residency. */
+        const size_t per = mh_kv_bytes_per_token_ctx(&s->m, kvq8, nc);
+        kv_need = per * (size_t)nc;
+        if (plan_total && kv_need > plan_total) kv_need = plan_total;
+        const size_t cap = plan_total / 4;
+        if (kv_need > cap) kv_need = cap;
+    }
+    /* Plan both sides of the budget together: selective residency sees the
+     * bytes the requested or default context needs before it takes memory. */
+    mh_mem_plan_set_kv_need(kv_need);
+    ws_plan_model(&s->ws, &s->m.g);
+    mh_mem_plan_report();   /* one line: the total and the shares */
     if (!o || o->n_ctx <= 0) {
         const size_t allowed = mh_mem_plan_kv_allowed();
         const int asked = nc;
@@ -1075,6 +1094,7 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
     s->last_reason_len = 0;
     s->last_reason_cap = 0;
     int rc = -1;
+    double tokenize_s = 0.0, sample_s = 0.0;
 
     /* the prompt is as long as the conversation, so its buffer follows the
      * text instead of stopping at one fixed number of tokens */
@@ -1115,6 +1135,7 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
                               "a projector file (/mmproj <file>)");
         goto out;
     }
+    const double tok_t0 = mh_diag_on ? now_s() : 0.0;
     if (with_mm) {
         const double ti = now_s();
         if (mh_vl_prompt_build_assets(&s->mm, s->tok, prompt, media, s->max_pixels,
@@ -1135,6 +1156,7 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
             goto out;
         }
     }
+    if (mh_diag_on) tokenize_s = now_s() - tok_t0;
     if (np <= 0) {
         snprintf(err, errcap, "the prompt tokenizes to nothing");
         goto out;
@@ -1177,6 +1199,8 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
     double t0 = now_s();
     uint64_t db0 = 0, dr0 = 0, rb0 = 0, rn0 = 0;
     ws_stats_io(&s->ws, &db0, &dr0, &rb0, &rn0);
+    const uint64_t res0 = s->ws.bytes_resident, cache0 = s->ws.bytes_cache;
+    const double read0 = s->ws.read_seconds;
     double k0 = s->ws.compute_seconds, w0 = s->ws.wait_seconds;
 
     /* A streamed file pays one pass over the weights for every slice, so the
@@ -1247,6 +1271,7 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
     reason_out rout = { s, cb, reply, replycap, &ro, &cut };
     for (int i = 0; i < max_tokens && s->pos < s->c.n_ctx; i++) {
         if (s->cancel) { rc = -3; break; }
+        const double smp_t0 = mh_diag_on ? now_s() : 0.0;
         if (s->n_bias) sampler_apply_logit_bias(logits, s->m.n_vocab,
                                                s->bias_ids, s->bias_values, s->n_bias);
         if (s->gram && mh_grammar_filter(s->gram, logits, s->m.n_vocab,
@@ -1256,6 +1281,7 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
             goto out;
         }
         int id = sampler_pick(&smp, logits, s->m.n_vocab, recent, n_recent);
+        if (mh_diag_on) sample_s += now_s() - smp_t0;
         if (is_stop(s, id)) break;
         if (s->gram && mh_grammar_advance_token(s->gram, id) != 0) break;
         const int ctl = s->m.g.tok_types && s->m.g.tok_types[id] == 3;
@@ -1326,6 +1352,19 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
         st->kernel_s = s->ws.compute_seconds - k0;
         st->wait_s = s->ws.wait_seconds - w0;
         st->disk_gib = (double)(db - db0) / 1073741824.0;
+        const uint64_t resd = s->ws.bytes_resident - res0;
+        const uint64_t cached = s->ws.bytes_cache - cache0;
+        const uint64_t diskd = db - db0;
+        const uint64_t served = resd + cached + diskd;
+        if (served) {
+            st->resident_share = (double)resd / (double)served;
+            st->cache_share = (double)cached / (double)served;
+            st->disk_share = (double)diskd / (double)served;
+        }
+        const double drdt = s->ws.read_seconds - read0;
+        if (drdt > 1e-9) st->disk_rate_gbs = (double)diskd / drdt / 1e9;
+        st->tokenize_s = tokenize_s;
+        st->sample_s = sample_s;
         st->rss_mib = (double)mh_rss_bytes() / 1048576.0;
         st->cancelled = rc == -3;
     }

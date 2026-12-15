@@ -18,6 +18,9 @@ typedef struct {
     int    n_prompt, n_tokens;
     double prefill_s, decode_s, tok_s;   /* tok_s is decode tokens per second */
     double kernel_s, wait_s, disk_gib, rss_mib;
+    double disk_rate_gbs;                    /* engine reads while the turn ran */
+    double resident_share, cache_share, disk_share;  /* share of weight bytes */
+    double tokenize_s, sample_s;             /* --diag breakdown */
     int    cancelled;
 } mh_stats;
 

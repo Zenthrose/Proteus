@@ -90,8 +90,23 @@ controls are `--min-p`, `--presence-penalty`, `--frequency-penalty`,
 
 A file that is larger than the memory plan can now keep a selective resident
 part: output and token rows, attention weights, shared experts and hot routed
-experts stay in RAM while the rest still streams. The read queue also looks
-ahead to the next layer. This keeps the low-RAM promise and cuts disk reads.
+experts stay in RAM while the rest still streams. A light adaptive layer runs on
+top of that static choice: it tracks reuse and observed disk wait for streamed
+dense tensors, promotes hot ones into a small adaptive budget after two uses
+with real wait, and demotes them after eight passes without a use. Routed expert
+slices keep their own hot LRU set. The read queue uses six I/O slots and looks
+up to eight cache entries ahead (four chunks in prefill, two in decode), and
+k/v planning runs before selective residency: an explicit `--ctx` reserves its
+context bytes first, while the default context reserves up to a quarter of the
+plan so resident weights still get room. This keeps the low-RAM promise and cuts
+disk reads.
+
+The one-shot status line reports disk I/O seconds and GB/s, kernel and disk-wait
+shares, the resident/cache/disk byte split, and the cache hit/miss counts.
+`--diag` adds a per-run breakdown of tokenize, sampling, compute and disk wait;
+in one-shot runs it also shows the adaptive segment count, promoted/demoted
+counts, and the adaptive budget. The chat and image CLI runs print the same
+tokenize/sampling/prefill/kernel/disk-wait and weight-share breakdown.
 
 Model support now includes fused `attn_qkv`, yarn/llama3/dynamic rope scaling,
 generic sliding-window attention, Gemma-style sandwich norms and soft cap, and

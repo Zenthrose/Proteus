@@ -33,6 +33,12 @@ void ws_io_stop(mh_ws *ws);
 int  ws_io_issue(mh_ws *ws, uint64_t off, size_t n, void *dst);
 int  ws_io_wait(mh_ws *ws, int j, size_t *n_out, double *dt_out);
 void ws_io_rate_note(mh_ws *ws, size_t n, double dt);
+/* queue one cache slot read ahead of the matvec; skip a cache slot already in
+ * use by the three current matvec blocks */
+void ws_prefetch_chunk(mh_ws *ws, uint64_t off, size_t n,
+                       const int *skip_slots, int n_skip);
+/* feedback layer: note one whole-tensor matvec and its disk wait */
+void ws_adapt_note(mh_ws *ws, const mh_tensor *t, double wait_s);
 
 /* --- ws_block.c: cache slots, lookahead, one block of a matvec --- */
 ws_block ws_block_prep(mh_ws *ws, uint64_t off, size_t n, int buf);

@@ -63,7 +63,7 @@ static void *io_worker(void *arg)
         int j = -1;
         for (;;) {
             if (ws->io_quit) { pthread_mutex_unlock(&ws->io_mu); return NULL; }
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < MH_IO_SLOTS; i++)
                 if (ws->io[i].state == 1) { j = i; ws->io[i].state = 2; break; }
             if (j >= 0) break;
             pthread_cond_wait(&ws->io_cv, &ws->io_mu);
@@ -89,7 +89,7 @@ int ws_io_start(mh_ws *ws)
     pthread_mutex_init(&ws->io_mu, NULL);
     pthread_cond_init(&ws->io_cv, NULL);
     if (!ws->stage || !ws->stage2 || !ws->stage3 || !ws->pre_buf[0] || !ws->pre_buf[1]) return -1;
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < MH_IO_SLOTS; i++)
         if (pthread_create(&ws->io_tid[i], NULL, io_worker, ws) == 0) ws->io_workers++;
     if (ws->io_workers > 0) {
         ws->io_on = 1;
@@ -118,7 +118,7 @@ int ws_io_issue(mh_ws *ws, uint64_t off, size_t n, void *dst)
 {
     int j = -1;
     pthread_mutex_lock(&ws->io_mu);
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < MH_IO_SLOTS; i++)
         if (ws->io[i].state == 0) { j = i; break; }
     if (j >= 0) {
         ws->io[j].off = off;
@@ -173,6 +173,8 @@ const void *ws_span(mh_ws *ws, uint64_t off, size_t n)
         ws->reads++;
         ws->bytes_ram += n;
         ws->ram_blocks++;
+        ws->bytes_resident += n;
+        ws->resident_blocks++;
         return rp;
     }
     int cache_slot = -1;
@@ -188,6 +190,8 @@ const void *ws_span(mh_ws *ws, uint64_t off, size_t n)
             ws->reads++;
             ws->bytes_ram += n;
             ws->ram_blocks++;
+            ws->bytes_cache += n;
+            ws->cache_blocks++;
             return ws->cache + (size_t)hi * (ws->chunk + MH_WS_ALIGN);
         }
     }
@@ -255,4 +259,32 @@ void ws_stats_io(const mh_ws *ws, uint64_t *disk_bytes, uint64_t *disk_reads,
     if (disk_reads) *disk_reads = ws->disk_reads;
     if (ram_bytes) *ram_bytes = ws->bytes_ram;
     if (ram_blocks) *ram_blocks = ws->ram_blocks;
+}
+
+void ws_stream_stats(const mh_ws *ws, mh_stream_stats *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!ws) return;
+    out->disk_bytes = ws->bytes_disk;
+    out->disk_reads = ws->disk_reads;
+    out->resident_bytes = ws->bytes_resident;
+    out->resident_blocks = ws->resident_blocks;
+    out->cache_bytes = ws->bytes_cache;
+    out->cache_blocks = ws->cache_blocks;
+    out->bytes_read = ws->bytes_read;
+    out->reads = ws->reads;
+    out->read_s = ws->read_seconds;
+    out->wait_s = ws->wait_seconds;
+    out->compute_s = ws->compute_seconds;
+    out->held_resident = ws->resident_bytes + ws->seg_bytes + ws->hot_bytes;
+    out->held_hot = ws->hot_bytes;
+    out->hot_budget = ws->hot_budget;
+    out->held_cache = ws->cache_bytes;
+    out->adapt_entries = ws->adapt_n;
+    out->resident_segments = ws->n_seg - ws->adapt_segments;
+    out->adaptive_segments = ws->adapt_segments;
+    out->hot_segments = ws->n_seg;
+    out->adapt_promoted = ws->adapt_promoted;
+    out->adapt_demoted = ws->adapt_demoted;
 }

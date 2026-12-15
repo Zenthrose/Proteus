@@ -103,10 +103,16 @@ static void check_plan(int *fails)
     size_t blk = mh_mem_plan_take_block(fits, MH_MEM_PLAN_AUTO);
     size_t want = mh_mem_plan_take_block(fits, 4096 * mib);   /* an ask past the plan */
     size_t kv = mh_mem_plan_kv_allowed();
+    /* a known k/v need limits selective residency to the room left after it */
+    mh_mem_plan_reset();
+    mh_mem_plan_set_total(total);
+    mh_mem_plan_set_kv_need(200 * mib);
+    size_t partial = mh_mem_plan_resident_partial_avail();
+    mh_mem_plan_set_kv_need(0);
 
     int ok = no_res == 0 && tight == 0 && res == fits && blk > 0 && blk <= total / 4 &&
              blk <= total - res && want <= total - res && kv > 0 &&
-             res + blk + kv <= total;
+             res + blk + kv <= total && partial <= 56 * mib;
     if (ok)
         printf("  agent check: ok   memory plan: of %zu MiB, resident %zu, block %zu, "
                "k/v %zu, a 4 GiB ask was cut to %zu, and a fitting file streamed "

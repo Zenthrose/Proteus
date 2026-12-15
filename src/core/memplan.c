@@ -39,6 +39,7 @@ static size_t g_pinned_total;   /* tests and --mem: fixed total */
 static int    g_have_total;
 static size_t g_resident;       /* taken by the resident copy */
 static size_t g_block;          /* taken by the block cache */
+static size_t g_kv_need;        /* reserved for the requested/default context */
 static size_t g_cap;            /* the address-space cap, once it is set */
 static int    g_warned_room;    /* the free-memory refusal was already logged */
 
@@ -124,9 +125,14 @@ size_t mh_mem_plan_take_resident_more(size_t file_bytes)
     return file_bytes;
 }
 
+void mh_mem_plan_set_kv_need(size_t bytes)
+{
+    g_kv_need = page_round(bytes);
+}
+
 /* Selective resident memory is capped like the whole-file rule: at most half
- * of the plan. It must also leave room after the block cache so the k/v cache
- * still has at least a tenth of the total to grow into. */
+ * of the plan. It must also leave room after the block cache for the k/v cache
+ * to grow into: at least the reserved context need, or a tenth of the total. */
 size_t mh_mem_plan_resident_partial_avail(void)
 {
     size_t total = mh_mem_plan_total();
@@ -136,6 +142,7 @@ size_t mh_mem_plan_resident_partial_avail(void)
     size_t used = g_resident + g_block;
     size_t left_total = total > used ? total - used : 0;
     size_t keep = total / 100 * 10;
+    if (g_kv_need > keep) keep = g_kv_need;
     size_t left_kv = left_total > keep ? left_total - keep : 0;
     size_t allow = left_res < left_kv ? left_res : left_kv;
     size_t room = mh_mem_plan_room();
@@ -235,15 +242,17 @@ void mh_mem_plan_report(void)
     if (!total) return;
     size_t cap = mh_mem_plan_guard();
     MH_LOG("memory plan: total %zu MiB (%d%% of free, less a %d MiB reserve), resident "
-           "%zu MiB, block cache %zu MiB, k/v up to %zu MiB, hard cap %zu MiB",
+           "%zu MiB, block cache %zu MiB, k/v up to %zu MiB (reserved %zu MiB), "
+           "hard cap %zu MiB",
            total >> 20, PLAN_SHARE, PLAN_RESERVE_MB, g_resident >> 20, g_block >> 20,
-           mh_mem_plan_kv_allowed() >> 20, cap >> 20);
+           mh_mem_plan_kv_allowed() >> 20, g_kv_need >> 20, cap >> 20);
 }
 
 void mh_mem_plan_reset(void)
 {
     g_resident = 0;
     g_block = 0;
+    g_kv_need = 0;
     g_warned_room = 0;
 }
 

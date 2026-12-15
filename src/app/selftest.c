@@ -254,7 +254,7 @@ static int selftest_slot_pin(void)
     ws_warm_rows(&ws, &t, 0);       /* wants slot 2 */
     const uint64_t reads1 = ws.reads;
     int quiet = reads1 == reads0 && ws.cache_key[1] == 0 && ws.cache_key[2] == 0;
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < MH_WS_CW_SLOTS; k++)
         if (ws.cw[k].valid && (ws.cw[k].slot == 1 || ws.cw[k].slot == 2)) quiet = 0;
     const int sett = ws_block_settle(&ws, &a) == 0 && ws_block_settle(&ws, &b) == 0;
     const int intactA = sett && ws.cache_key[1] == off1 + 1 &&
@@ -279,7 +279,7 @@ static int selftest_slot_pin(void)
     t.offset = off2;
     ws_warm_rows(&ws, &t, 0);
     int cw2 = 0;
-    for (int k = 0; k < 4; k++)
+    for (int k = 0; k < MH_WS_CW_SLOTS; k++)
         if (ws.cw[k].valid && (ws.cw[k].slot == 1 || ws.cw[k].slot == 2)) cw2++;
     const int control = ws.reads == readsC + 2 && cw2 == 2;
     ws_warm_flush(&ws);

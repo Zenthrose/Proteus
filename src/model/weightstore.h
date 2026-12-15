@@ -6,6 +6,8 @@
 
 #define MH_MAX_THREADS 16
 #define MH_BATCH_MAX   256  /* tokens in one batched prompt slice; --batch picks */
+#define MH_IO_SLOTS    6    /* async pread slots, no extra staging memory */
+#define MH_WS_CW_SLOTS 8    /* cache lookahead entries, in-flight or queued */
 typedef void (*mh_mv_fn)(float *, const void *, const float *, int, int);
 /* two tokens share one weight decode */
 typedef void (*mh_mv2_fn)(float *, float *, const void *, const float *, const float *, int, int);
@@ -62,8 +64,10 @@ typedef struct {
         uint64_t off;
         size_t   n;
         unsigned char *ptr;
-        int      hot;      /* 1: dynamically pinned expert slice, evictable */
+        int      hot;      /* 1: dynamically pinned slice, evictable */
+        int      adaptive; /* 1: promoted from matvec feedback */
         uint64_t stamp;    /* LRU clock for hot segments */
+        uint64_t epoch;    /* forward pass when last used */
     } *seg;
     int            n_seg, cap_seg;
     unsigned char *seg_arena;
@@ -81,6 +85,22 @@ typedef struct {
         uint64_t last;
     } hot_seen[8192];   /* must cover one pass: large MoE layers touch many slices */
     int            hot_seen_n;
+    /* Adaptive residency: a streamed whole tensor seen again with real disk
+     * wait is promoted into the hot budget; a promoted tensor unused for a few
+     * passes is demoted. This is the feedback layer on top of the static plan. */
+    struct {
+        uint64_t off;
+        size_t   n;
+        uint16_t hits;
+        uint8_t  promoted;
+        uint64_t last;
+        double   wait_s;
+    } *adapt;
+    int            adapt_n, adapt_cap;
+    uint64_t       adapt_epoch;
+    uint64_t       adapt_promoted, adapt_demoted;
+    size_t         adapt_pass_bytes;   /* promotion copy limit per pass */
+    int            adapt_segments;
     /* pending cross-layer/tensor lookaheads, in request order */
     struct {
         uint64_t off;
@@ -116,7 +136,7 @@ typedef struct {
         uint64_t off;
         size_t   n;
         size_t   slot;
-    } cw[4];
+    } cw[MH_WS_CW_SLOTS];
     uint64_t bytes_read;   /* every block served, from disk or from ram */
     uint64_t reads;
     /* the same traffic, split by where the bytes came from: a real pread, or
@@ -131,6 +151,8 @@ typedef struct {
 
     uint64_t bytes_disk, disk_reads;
     uint64_t bytes_ram, ram_blocks;
+    uint64_t bytes_resident, resident_blocks; /* bytes served from resident segments */
+    uint64_t bytes_cache, cache_blocks;       /* bytes served from cache hits */
 
     /* bounded cache of raw weight blocks: the first `cache_slots` chunk sized
      * blocks read are kept, the rest always come from disk. Never the whole
@@ -155,7 +177,7 @@ typedef struct {
 
     /* three read slots, one helper thread each: two chunks are read ahead of
      * the kernel and one slot is kept for the next tensor's first chunk */
-    pthread_t       io_tid[3];
+    pthread_t       io_tid[MH_IO_SLOTS];
     pthread_mutex_t io_mu;
     pthread_cond_t  io_cv;
     int             io_on;      /* the helper threads are running */
@@ -169,7 +191,7 @@ typedef struct {
         int      state;         /* 0 free, 1 queued, 2 taken, 3 done, 4 failed */
                 int             err;
         double          dt;
-    } io[3];
+    } io[MH_IO_SLOTS];
 
     /* a small pool that splits one weight chunk across threads, row by row */
     int             n_threads;   /* 1 means the caller does all the work */
@@ -277,6 +299,20 @@ void ws_stats(const mh_ws *ws, uint64_t *bytes, uint64_t *reads);
  * ram (the resident buffer or a cache hit). Any pointer may be NULL. */
 void ws_stats_io(const mh_ws *ws, uint64_t *disk_bytes, uint64_t *disk_reads,
                  uint64_t *ram_bytes, uint64_t *ram_blocks);
+/* One snapshot for streaming quality metrics: where the weight bytes came
+ * from, how fast the engine's reads ran, how much is held resident, and how
+ * many adaptive promotions or demotions happened. */
+typedef struct {
+    uint64_t disk_bytes, disk_reads;
+    uint64_t resident_bytes, resident_blocks;
+    uint64_t cache_bytes, cache_blocks;
+    uint64_t bytes_read, reads;
+    double   read_s, wait_s, compute_s;
+    size_t   held_resident, held_hot, held_cache, hot_budget;
+    int      resident_segments, hot_segments, adaptive_segments, adapt_entries;
+    uint64_t adapt_promoted, adapt_demoted;
+} mh_stream_stats;
+void ws_stream_stats(const mh_ws *ws, mh_stream_stats *out);
 
 /* streaming ops: read only the rows that are computed, then drop them */
 int ws_matvec(mh_ws *ws, const mh_backend *be, const mh_tensor *t,

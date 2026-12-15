@@ -29,6 +29,10 @@ size_t mh_mem_plan_take_resident_more(size_t file_bytes);
 /* How much selective resident memory the plan can still give (up to half the
  * total, inside the memory free now, and leaving a tenth for the k/v cache). */
 size_t mh_mem_plan_resident_partial_avail(void);
+/* Reserve bytes for the k/v cache before selective residency is planned. The
+ * residency share then leaves at least this much room (or the old tenth of the
+ * plan, when this is smaller). 0 forgets the reservation. */
+void   mh_mem_plan_set_kv_need(size_t bytes);
 /* Take up to `want` bytes of selective resident memory; returns what it took. */
 size_t mh_mem_plan_take_resident_partial(size_t want);
 /* Give back selective resident bytes when the allocation failed. */

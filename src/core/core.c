@@ -11,6 +11,7 @@
 
 int    mh_logits_all;
 int    mh_op_on;
+int    mh_diag_on;
 double mh_op_sec[MH_OP_N];
 double mh_attn_sec;
 long   mh_op_calls[MH_OP_N];

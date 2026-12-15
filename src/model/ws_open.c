@@ -153,15 +153,16 @@ void ws_plan_model(mh_ws *ws, const mh_gguf *g)
 
     const size_t avail = mh_mem_plan_resident_partial_avail();
     if (avail < (64u << 10)) return;
+    /* Keep a share for dynamic residency: a quarter (at most 512 MiB) for
+     * hot routed-expert slices, or a smaller slice (at most 128 MiB) for
+     * adaptive promotion of streamed dense tensors that show reuse and real
+     * disk wait. The static plan uses the rest, so the adaptive layer stays
+     * light and never takes most of the resident budget from the static pass. */
     const int routed = g->n_expert > 0;
-    /* Keep a share for hot routed experts that are used again and again. */
-    size_t hot_reserve = 0;
-    if (routed) {
-        hot_reserve = avail / 4;
-        const size_t cap = (size_t)512 << 20;
-        if (hot_reserve > cap) hot_reserve = cap;
-        hot_reserve &= ~(size_t)4095;
-    }
+    size_t hot_reserve = routed ? avail / 4 : avail / 16;
+    const size_t cap = (routed ? (size_t)512 : (size_t)128) << 20;
+    if (hot_reserve > cap) hot_reserve = cap;
+    hot_reserve &= ~(size_t)4095;
     size_t budget = avail > hot_reserve ? avail - hot_reserve : 0;
 
     seg_cand *cs = malloc(sizeof *cs * (size_t)g->n_tensors);
@@ -193,11 +194,11 @@ void ws_plan_model(mh_ws *ws, const mh_gguf *g)
     free(cs);
 
     /* The arena needs one extra alignment block for the aligned tail read.
-     * Routed models leave most of the resident share unused by the static
-     * picks, so give the rest to the hot-expert budget instead of keeping only
-     * the small fixed reserve: a token's expert working set can be larger. */
+     * Any part of the resident share the static picks leave unused goes to the
+     * hot budget: expert slices use it on routed models, and adaptive
+     * promotion uses it on dense models whose large tensors did not fit. */
     const size_t arena_bytes = total ? total + MH_WS_ALIGN : 0;
-    if (routed) hot_reserve = arena_bytes < avail ? avail - arena_bytes : 0;
+    if (arena_bytes < avail) hot_reserve = avail - arena_bytes;
     size_t commit = arena_bytes + hot_reserve;
     if (arena_bytes) commit = commit;   /* already page aligned */
     if (!commit) { free(chosen); return; }
@@ -234,7 +235,9 @@ void ws_plan_model(mh_ws *ws, const mh_gguf *g)
             s->n = t->nbytes;
             s->ptr = dst;
             s->hot = 0;
+            s->adaptive = 0;
             s->stamp = 0;
+            s->epoch = 0;
             pos += align_seg(t->nbytes);
             ws->seg_bytes += t->nbytes;
         }
@@ -398,6 +401,7 @@ void ws_close(mh_ws *ws)
         if (ws->seg[i].hot) free(ws->seg[i].ptr);
     free(ws->seg);
     free(ws->seg_arena);
+    free(ws->adapt);
     for (int i = 0; i < ws->rep8_n; i++) mh_i8_repack_free(ws->rep8[i].rep);
     free(ws->rep8);
     mh_free_lazy(ws->cache, ws->cache_map_bytes);

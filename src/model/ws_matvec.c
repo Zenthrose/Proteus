@@ -116,6 +116,19 @@ typedef struct {
     mh_mv_batch_pre_fn ti8p; /* the same tile, activations shared by the pool */
 } mh_tile_sel;
 
+/* Queue chunk `c` of this matvec into its cache slot. Prefill issues several
+ * chunks ahead; decode keeps a shorter queue. */
+static void prefetch_chunk_index(mh_ws *ws, uint64_t base, size_t rb,
+                                 size_t rows_per, int n_out, int c,
+                                 const int *skip, int n_skip)
+{
+    const uint64_t r0 = (uint64_t)c * (uint64_t)rows_per;
+    if (r0 >= (uint64_t)n_out) return;
+    size_t rows = (size_t)n_out - (size_t)r0;
+    if (rows > rows_per) rows = rows_per;
+    ws_prefetch_chunk(ws, base + r0 * rb, rows * rb, skip, n_skip);
+}
+
 static int matvec_run(mh_ws *ws, const mh_tensor *t,
                       void (*mv)(float *, const void *, const float *, int, int),
                       mh_mv2_fn mv2, mh_mv4_fn mv4, const mh_tile_sel *sel,
@@ -170,7 +183,26 @@ static int matvec_run(mh_ws *ws, const mh_tensor *t,
         if (!blk2.ptr) return -1;
     }
 
+    /* Prefill benefits from a deeper read-ahead queue than decode. The extra
+     * reads go into existing cache slots, so they add no staging memory and
+     * still obey the same cache budget. */
+    const int pf_depth = n_tok > 1 ? 4 : 2;
+    int pf_next = n_chunks;
+    if (ws->cache && ws->cache_slots >= 8 && ws->io_on && ws->io_async &&
+        !ws->io_sync_now) {
+        const int skip[3] = { cur.slot, blk1.slot, blk2.slot };
+        for (int c3 = 3; c3 < 3 + pf_depth; c3++)
+            prefetch_chunk_index(ws, base, rb, rows_per, n_out, c3, skip, 3);
+        pf_next = 3 + pf_depth;
+    }
+
     for (int c = 0; c < n_chunks; c++) {
+        if (pf_next < n_chunks) {
+            const int skip[3] = { cur.slot, blk1.slot, blk2.slot };
+            const int want = c + 2 + pf_depth;
+            for (; pf_next < n_chunks && pf_next <= want; pf_next++)
+                prefetch_chunk_index(ws, base, rb, rows_per, n_out, pf_next, skip, 3);
+        }
         double t0 = mh_now();
         /* one call per group of tokens over the whole chunk. Tiling the chunk
          * by rows was measured too: it cut the wait a little but cost the
@@ -447,10 +479,16 @@ static int matvec_multi(mh_ws *ws, const mh_backend *be, const mh_tensor *t,
         if (erb) ws_hot_touch(ws, t->offset + (uint64_t)row0 * erb,
                              (size_t)n_rows * erb);
     }
+    const double wait0 = ws->wait_seconds;
     int rc = matvec_run(ws, t, mv, mv2, mv4, &sel, prep, mvpre, tprep,
                         row0, n_rows, x, n_tok, y);
     if (prep) be->i8_prep_free(prep);
     if (tprep) be->i8_batch_prep_free(tprep);
+    /* Whole-tensor feedback for adaptive selective residency. Expert slices
+     * keep their own hot_touch rule and are not fed through this path. */
+    if (rc == 0 && row0 == 0 && n_rows == 0 && ws->hot_budget && !ws->resident &&
+        !strstr(t->name, "_exps"))
+        ws_adapt_note(ws, t, ws->wait_seconds - wait0);
     return rc;
 }
 

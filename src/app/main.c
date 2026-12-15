@@ -147,6 +147,7 @@ static void usage(void)
         "  --no-int8-tile      float prompt tile instead of the int8 one (for A/B)\n"
         "  --no-batch-q6       Q6_K tensors use the 2/4-token kernels (for A/B)\n"
         "  --profile           print the time spent in each matvec group\n"
+        "  --diag              show tokenize, sampling, disk wait and weight-source split\n"
         "  --logits-all        output matvec for every prompt row (for A/B)\n"
         "  --logits-dump-step <f>  write the logits after one decode step (a kernel check)\n"
         "  --no-resident       always stream a weight file, never hold it whole\n"
@@ -364,9 +365,6 @@ static int run_infer(const opts_t *o)
         mh_model_free(&m);
         return 1;
     }
-    ws_plan_model(&ws, &m.g);
-
-    mh_mem_plan_report();   /* one line: the total and the three shares */
     /* the per-op kernel timer costs a clock read per matvec; MH_OP=1 turns it
      * on, and the run line then adds one line with the six groups */
     if (getenv("MH_OP") && *getenv("MH_OP")) mh_op_on = 1;
@@ -399,19 +397,37 @@ static int run_infer(const opts_t *o)
                 (double)(mh_kv_bytes_per_token(&m) *
                          (size_t)(m.g.n_ctx > 0 ? m.g.n_ctx : 1)) / 1048576.0,
                 (int)m.g.n_ctx);
+    size_t kv_need = 0;
+    const size_t plan_total = mh_mem_plan_total();
+    if (o->n_ctx > 0) {
+        kv_need = mh_kv_bytes_per_token_ctx(&m, kvq8, n_ctx) * (size_t)n_ctx;
+        if (plan_total && kv_need > plan_total) kv_need = plan_total;
+    } else {
+        /* Default context: reserve up to a quarter of the plan for k/v. The
+         * model's own limit can exceed the machine many times over; reserving
+         * all of it would leave nothing for selective residency. */
+        const size_t per = mh_kv_bytes_per_token_ctx(&m, kvq8, n_ctx);
+        kv_need = per * (size_t)n_ctx;
+        if (plan_total && kv_need > plan_total) kv_need = plan_total;
+        const size_t cap = plan_total / 4;
+        if (kv_need > cap) kv_need = cap;
+    }
+    /* Plan the k/v reservation and selective residency together, before the
+     * first pass: hot weights cannot take the room the requested context needs. */
+    mh_mem_plan_set_kv_need(kv_need);
+    ws_plan_model(&ws, &m.g);
+    mh_mem_plan_report();   /* one line: the total and the shares */
     if (o->n_ctx <= 0) {
         const size_t allowed = mh_mem_plan_kv_allowed();
+        const int asked_ctx = n_ctx;
         size_t per = 0;
-        const int fit = mh_kv_ctx_fit(&m, kvq8, allowed, n_ctx, &per);
-        if (fit != n_ctx) {
-            n_ctx = fit;
-            if (!o->quiet)
-                fprintf(stderr, "[proteus] ctx %d tokens: one token needs %.1f KiB of "
-                        "cache, the plan allows %.0f MiB\n", n_ctx, (double)per / 1024.0,
-                        (double)allowed / 1048576.0);
+        n_ctx = mh_kv_ctx_fit(&m, kvq8, allowed, n_ctx, &per);
+        if (n_ctx != asked_ctx && !o->quiet) {
+            fprintf(stderr, "[proteus] ctx %d tokens: one token needs %.1f KiB of "
+                    "cache, the plan allows %.0f MiB\n", n_ctx, (double)per / 1024.0,
+                    (double)allowed / 1048576.0);
             /* the plan counted two bytes per value here, so the rows are halves */
-            if (!o->quiet &&
-                mh_kv_bytes_per_token_ctx(&m, kvq8, n_ctx) < mh_kv_bytes_per_token_mode(&m, kvq8))
+            if (mh_kv_bytes_per_token_ctx(&m, kvq8, n_ctx) < mh_kv_bytes_per_token_mode(&m, kvq8))
                 fprintf(stderr, "[proteus] k/v: rows as 16-bit halves, two bytes per value\n");
         }
     }
@@ -512,6 +528,7 @@ static int run_infer(const opts_t *o)
     int pos = 0;
     float *logits_tmp = NULL;
     int generated_total = 0;
+    double tokenize_s = 0.0, sample_s = 0.0;
     double t_start = mh_now();
 
     char line[8192];
@@ -529,7 +546,9 @@ static int run_infer(const opts_t *o)
         }
 
         int prompt_ids[4096];
+        const double tok_t0 = mh_diag_on ? mh_now() : 0.0;
         int np = tok_encode(tok, text, prompt_ids, 4096);
+        if (mh_diag_on) tokenize_s += mh_now() - tok_t0;
         if (m.g.add_bos && !o->no_bos && np < 4096) {
             /* prepend bos when the file asks for it, unless --no-bos says the
              * other engine will not */
@@ -599,6 +618,7 @@ static int run_infer(const opts_t *o)
         int stopped_by_str = 0;
         if (gram) mh_grammar_reset(gram);
         for (int i = 0; i < o->n_predict && pos < c.n_ctx; i++) {
+            const double smp_t0 = mh_diag_on ? mh_now() : 0.0;
             if (o->n_bias) sampler_apply_logit_bias(logits, m.n_vocab,
                                                    o->bias_ids, o->bias_values, o->n_bias);
             if (gram && mh_grammar_filter(gram, logits, m.n_vocab, tok_eos(tok), 1) <= 0) {
@@ -606,6 +626,7 @@ static int run_infer(const opts_t *o)
                 break;
             }
             int id = sampler_pick(&s, logits, m.n_vocab, recent, n_recent);
+            if (mh_diag_on) sample_s += mh_now() - smp_t0;
             if (id == tok_eos(tok)) break;
             if (gram && mh_grammar_advance_token(gram, id) != 0) break;
             /* a control token marks a turn boundary, so it is not reply text.
@@ -671,25 +692,53 @@ done:;
     double dt = mh_now() - t_start;
     uint64_t disk_b = 0, disk_r = 0, ram_b = 0, ram_n = 0;
     ws_stats_io(&ws, &disk_b, &disk_r, &ram_b, &ram_n);
+    mh_stream_stats ss;
+    ws_stream_stats(&ws, &ss);
+    const uint64_t served = ss.resident_bytes + ss.cache_bytes + ss.disk_bytes;
+    const double rp = served ? 100.0 * (double)ss.resident_bytes / (double)served : 0.0;
+    const double cp = served ? 100.0 * (double)ss.cache_bytes / (double)served : 0.0;
+    const double dp = served ? 100.0 * (double)ss.disk_bytes / (double)served : 0.0;
+    const double disk_gbs = ss.read_s > 1e-9 ? (double)ss.disk_bytes / ss.read_s / 1e9 : 0.0;
     fprintf(stderr,
             "[proteus] %d tokens in %.2fs = %.2f tok/s | weights: disk %.2f GiB in %llu reads, "
             "RAM %.2f GiB in %llu blocks "
-            "| disk io %.2fs, kernel %.2fs (%.0f%%), disk wait %.2fs (%.0f%%), other %.2fs, "
-            "reads %s "
+            "| disk io %.2fs @ %.2f GB/s, kernel %.2fs (%.0f%%), disk wait %.2fs (%.0f%%), "
+            "other %.2fs, reads %s "
+            "| resident %.0f%% (%.2f GiB), cache %.0f%% (%.2f GiB), disk %.0f%% "
             "| cache %.0f MiB (%zu slots, %zu writes) hit %llu miss %llu "
             "| rss %.1f MiB | ctx %d/%d\n",
             generated_total, dt, dt > 0 ? generated_total / dt : 0.0,
             (double)disk_b / 1073741824.0, (unsigned long long)disk_r,
             (double)ram_b / 1073741824.0, (unsigned long long)ram_n,
-            ws.read_seconds,
+            ws.read_seconds, disk_gbs,
             ws.compute_seconds, dt > 0 ? 100.0 * ws.compute_seconds / dt : 0.0,
             ws.wait_seconds, dt > 0 ? 100.0 * ws.wait_seconds / dt : 0.0,
             dt - ws.compute_seconds - ws.wait_seconds > 0.0 ?
                 dt - ws.compute_seconds - ws.wait_seconds : 0.0,
             ws.io_sync_now ? "inline" : "overlapped",
+            rp, (double)ss.resident_bytes / 1073741824.0,
+            cp, (double)ss.cache_bytes / 1073741824.0, dp,
             (double)ws.cache_bytes / 1048576.0, ws.cache_slots, ws.cache_fill,
             (unsigned long long)ws.cache_hits, (unsigned long long)ws.cache_misses,
             (double)mh_rss_bytes() / 1048576.0, pos, c.n_ctx);
+    if (mh_diag_on) {
+        double other = dt - ws.compute_seconds - ws.wait_seconds - tokenize_s - sample_s;
+        if (other < 0.0) other = 0.0;
+        fprintf(stderr,
+                "[proteus] diag: tokenize %.3fs, sampling %.3fs, compute %.3fs, "
+                "disk wait %.3fs, other %.3fs; disk %.2f GB/s; "
+                "weights resident %.0f%% (%.2f GiB), cache %.0f%% (%.2f GiB), "
+                "disk %.0f%% (%.2f GiB); adaptive %d resident of %.0f MiB held "
+                "(budget %.0f MiB, %d tracked), %llu promoted, %llu demoted\n",
+                tokenize_s, sample_s, ws.compute_seconds, ws.wait_seconds, other,
+                disk_gbs, rp, (double)ss.resident_bytes / 1073741824.0,
+                cp, (double)ss.cache_bytes / 1073741824.0,
+                dp, (double)ss.disk_bytes / 1073741824.0,
+                ss.adaptive_segments, (double)ss.held_hot / 1048576.0,
+                (double)ss.hot_budget / 1048576.0, ss.adapt_entries,
+                (unsigned long long)ss.adapt_promoted,
+                (unsigned long long)ss.adapt_demoted);
+    }
 
     if (mh_op_on) {
         static const char *nm[MH_OP_N] = { "qkv", "attn out", "ffn gate+up",
@@ -939,6 +988,14 @@ static int run_chat_cli(opts_t *o)
                             "prefill %.1fs, rss %.0f MiB\n",
                     st.n_prompt, st.n_tokens, mh_now() - t0, st.tok_s, st.prefill_s,
                     st.rss_mib);
+        if (mh_diag_on)
+            fprintf(stderr, "[proteus] diag: tokenize %.3fs, sampling %.3fs, "
+                            "prefill %.3fs, decode %.3fs, kernel %.3fs, disk wait %.3fs; "
+                            "disk %.2f GB/s; weights resident %.0f%%, cache %.0f%%, disk %.0f%%\n",
+                    st.tokenize_s, st.sample_s, st.prefill_s, st.decode_s,
+                    st.kernel_s, st.wait_s, st.disk_rate_gbs,
+                    100.0 * st.resident_share, 100.0 * st.cache_share,
+                    100.0 * st.disk_share);
         char *a = strdup(reply);
         if (!a) { MH_ERR("out of memory"); rc = 1; break; }
         own[n] = a;
@@ -1020,10 +1077,19 @@ static int run_image_cli(opts_t *o)
     else if (rc != 0) MH_ERR("%s", err[0] ? err : "the turn failed");
     printf("\n");
     fflush(stdout);
-    if (rc == 0)
+    if (rc == 0) {
         fprintf(stderr, "[proteus] %d prompt tokens, %d out in %.1fs (%.2f tok/s), "
                         "prefill %.1fs, rss %.0f MiB\n",
                 st.n_prompt, st.n_tokens, mh_now() - t0, st.tok_s, st.prefill_s, st.rss_mib);
+        if (mh_diag_on)
+            fprintf(stderr, "[proteus] diag: tokenize/media %.3fs, sampling %.3fs, "
+                            "prefill %.3fs, decode %.3fs, kernel %.3fs, disk wait %.3fs; "
+                            "disk %.2f GB/s; weights resident %.0f%%, cache %.0f%%, disk %.0f%%\n",
+                    st.tokenize_s, st.sample_s, st.prefill_s, st.decode_s,
+                    st.kernel_s, st.wait_s, st.disk_rate_gbs,
+                    100.0 * st.resident_share, 100.0 * st.cache_share,
+                    100.0 * st.disk_share);
+    }
     free(user);
     free(prompt);
     free(reply);
@@ -1252,6 +1318,7 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--no-int8-tile") == 0) g_int8_tile = 0;
         else if (strcmp(a, "--no-batch-q6") == 0) g_no_batch_q6 = 1;
         else if (strcmp(a, "--profile") == 0) mh_op_on = 1;
+        else if (strcmp(a, "--diag") == 0) mh_diag_on = 1;
         else if (strcmp(a, "--logits-all") == 0) mh_logits_all = 1;
         else if (strcmp(a, "--rope-scale") == 0 && i + 1 < argc) o.rope_scale = (float)atof(argv[++i]);
         else if (strcmp(a, "--logits-dump") == 0 && i + 1 < argc) o.logits_dump = argv[++i];
