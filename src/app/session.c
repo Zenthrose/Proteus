@@ -1,0 +1,875 @@
+/* session.c - the model stays loaded, the kv cache is reused by prefix. */
+#include "app/session.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "core/core.h"
+#include "core/memplan.h"
+#include "core/cpu.h"
+#include "infer/forward.h"
+#include "math/math.h"
+#include "model/gguf.h"
+#include "model/sampler.h"
+#include "model/tokenizer.h"
+#include "model/weightstore.h"
+#include "vision/mmproj.h"
+#include "vision/vlprompt.h"
+
+struct mh_session {
+    mh_model m;
+    mh_ws ws;
+    mh_ctx c;
+    mh_tokenizer *tok;
+    char path[1024];
+    char arch[64];
+    char be[16];
+
+    int *ids;          /* tokens already in the kv cache, in order */
+    int n_ids, cap_ids;
+    int pos;
+
+    /* The last prompt, so the next turn tokenizes only the new part: its text,
+     * its ids, and one mark for every control token (where the encode cut the
+     * text). conv_ok is 0 when the model has no control token, or when the mark
+     * list was full: then every turn takes the full encode. */
+    char *conv;
+    size_t conv_len;
+    int *conv_ids;
+    int conv_n;
+    mh_tok_mark *conv_marks;
+    int conv_n_marks;
+    int conv_ok;
+
+    int stop_ids[8];
+    int n_stop;
+
+    /* the turn options --chat, --agent and --image hand to the sampler. A turn
+     * cannot change them, so the CLI and the window run the same sampler. */
+    int no_bos, top_k;
+    float repeat_penalty;
+    unsigned seed;
+
+    /* the vision half, when one is attached, and the image for the next turn */
+    mh_mmproj mm;
+    int has_mm;
+    int max_pixels;
+    char image[1024];
+    int rpos;                 /* rope position of the next decoded token */
+
+    pthread_mutex_t gen_mu;   /* one turn at a time */
+    int busy;
+    volatile int cancel;
+};
+
+typedef struct {
+    int n_prompt;
+    double prefill_s;
+} turn_state;
+
+static double now_s(void) { return mh_now(); }
+
+/* a prompt of 40 turns has a few hundred control tokens; this is generous */
+#define MH_CONV_MARKS 4096
+
+static void conv_clear(mh_session *s)
+{
+    free(s->conv);
+    s->conv = NULL;
+    s->conv_len = 0;
+    free(s->conv_ids);
+    s->conv_ids = NULL;
+    s->conv_n = 0;
+    free(s->conv_marks);
+    s->conv_marks = NULL;
+    s->conv_n_marks = 0;
+    s->conv_ok = 0;
+}
+
+const char *session_model(const mh_session *s) { return s ? s->path : ""; }
+const char *session_arch(const mh_session *s) { return s ? s->arch : ""; }
+const char *session_backend(const mh_session *s) { return s ? s->be : ""; }
+int session_ctx(const mh_session *s) { return s ? s->c.n_ctx : 0; }
+
+int session_token_count(mh_session *s, const char *text)
+{
+    if (!s || !s->tok || !text) return -1;
+    size_t cap = strlen(text) + 16;
+    int *ids = malloc(sizeof(int) * cap);
+    if (!ids) return -1;
+    int n = tok_encode(s->tok, text, ids, (int)cap);
+    free(ids);
+    return n;
+}
+int session_token_count_upto(mh_session *s, const char *text, int limit)
+{
+    if (!s || !s->tok || !text) return -1;
+    if (limit < 0) limit = 0;
+    const size_t cap = (size_t)limit + 2;
+    int *ids = malloc(sizeof(int) * cap);
+    if (!ids) return -1;
+    /* tok_encode fills at most cap ids, so a return of limit + 1 already says
+     * "over the limit"; anything at or under limit is the exact count */
+    int n = tok_encode(s->tok, text, ids, (int)cap);
+    free(ids);
+    return n;
+}
+int session_threads(const mh_session *s) { return s ? ws_threads(&s->ws) : 0; }
+int session_busy(const mh_session *s) { return s && s->busy; }
+void session_cancel(mh_session *s) { if (s) s->cancel = 1; }
+
+int session_has_vision(const mh_session *s) { return s && s->has_mm; }
+const char *session_image(const mh_session *s) { return s ? s->image : ""; }
+void session_set_max_pixels(mh_session *s, int px) { if (s) s->max_pixels = px; }
+int session_max_pixels(const mh_session *s) { return s ? s->max_pixels : 0; }
+
+void session_set_image(mh_session *s, const char *path)
+{
+    if (!s) return;
+    snprintf(s->image, sizeof s->image, "%s", path ? path : "");
+}
+
+int session_set_mmproj(mh_session *s, const char *path, char *err, size_t errcap)
+{
+    if (!s || !path || !*path) {
+        if (err && errcap) snprintf(err, errcap, "no projector path");
+        return -1;
+    }
+    if (s->has_mm) {
+        mmproj_close(&s->mm);
+        s->has_mm = 0;
+    }
+    if (mmproj_open(&s->mm, path, err, errcap) != 0) return -1;
+    /* The tower has its own weight store and its own pool. Without a count it
+     * stays at one thread, which made an image cost 16 s on the Kimi tower.
+     * It reads the same count as the text store, or the machine's own count
+     * when the text store took the automatic one. */
+    ws_set_threads(&s->mm.ws, ws_threads(&s->ws) > 1 ? ws_threads(&s->ws) : ws_avail_cpus());
+    if (s->mm.out_dim != s->c.n_embd) {
+        snprintf(err, errcap, "%s: the projector makes %d wide rows, but %s takes %d",
+                 path, s->mm.out_dim, s->path, s->c.n_embd);
+        mmproj_close(&s->mm);
+        return -1;
+    }
+    if ((int)s->m.g.n_deepstack && s->mm.n_deep != (int)s->m.g.n_deepstack)
+        MH_LOG("the projector has %d deepstack mergers, the model asks for %u",
+               s->mm.n_deep, s->m.g.n_deepstack);
+    s->has_mm = 1;
+    return 0;
+}
+
+void session_reset_history(mh_session *s)
+{
+    if (!s) return;
+    s->n_ids = 0;
+    s->pos = 0;
+    conv_clear(s);
+}
+
+/* the token ids that end a turn in the templates this engine knows */
+static void find_stop_ids(mh_session *s)
+{
+    static const char *names[] = { "<|im_end|>", "<|endoftext|>", "<|end_of_text|>",
+                                   "<|eot_id|>", "<|end|>", "</s>", "<end_of_turn>",
+                                   "<turn|>", "<|end▁of▁sentence|>" };
+    s->n_stop = 0;
+    int eos = tok_eos(s->tok);
+    if (eos >= 0 && s->n_stop < 8) s->stop_ids[s->n_stop++] = eos;
+    for (size_t i = 0; i < sizeof names / sizeof names[0] && s->n_stop < 8; i++) {
+        int id = tok_lookup(s->tok, names[i]);
+        if (id < 0 || id == eos) continue;
+        int dup = 0;
+        for (int k = 0; k < s->n_stop; k++) if (s->stop_ids[k] == id) dup = 1;
+        if (!dup) s->stop_ids[s->n_stop++] = id;
+    }
+}
+
+mh_session *session_open(const char *model_path, int n_ctx, int threads,
+                         char *err, size_t errcap)
+{
+    mh_session_opts o;
+    memset(&o, 0, sizeof o);
+    o.n_ctx = n_ctx;
+    o.threads = threads;
+    o.direct = -1;
+    return session_open_opts(model_path, &o, err, errcap);
+}
+
+mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
+                              char *err, size_t errcap)
+{
+    if (err && errcap) err[0] = 0;
+    if (!model_path || !*model_path) {
+        snprintf(err, errcap, "no model path");
+        return NULL;
+    }
+    mh_session *s = calloc(1, sizeof *s);
+    if (!s) { snprintf(err, errcap, "out of memory"); return NULL; }
+    snprintf(s->path, sizeof s->path, "%s", model_path);
+    snprintf(s->be, sizeof s->be, "%s", g_be ? g_be->name : "auto");
+    s->max_pixels = 768 * 768;
+    s->no_bos = o ? o->no_bos : 0;
+    s->top_k = (o && o->top_k > 0) ? o->top_k : 40;
+    s->repeat_penalty = (o && o->repeat_penalty > 0.0f) ? o->repeat_penalty : 1.05f;
+    s->seed = (o && o->seed) ? o->seed : 1234u;
+    pthread_mutex_init(&s->gen_mu, NULL);
+
+    char e[512] = { 0 };
+    if (mh_model_load(&s->m, model_path, e, sizeof e) != 0) {
+        snprintf(err, errcap, "%s", e);
+        session_close(s);
+        return NULL;
+    }
+    /* a diagnostic override for the linear rope scale a file carries, as on
+     * the one shot path: it goes in before the context reads it */
+    if (o && o->rope_scale > 0.0f) s->m.g.rope_scale = o->rope_scale;
+    snprintf(s->arch, sizeof s->arch, "%s", s->m.g.arch);
+    s->tok = tok_init(&s->m.g);
+    if (!s->tok) {
+        snprintf(err, errcap, "tokenizer init failed");
+        session_close(s);
+        return NULL;
+    }
+    /* chunk, cache and read path: the caller's choice when it made one, the
+     * engine rule otherwise. A session that read a different chunk than the one
+     * shot path would not be the same measurement. */
+    const size_t chunk = (o && o->chunk) ? o->chunk : ws_default_chunk(&s->m.g);
+    const size_t cache = (o && o->cache && o->cache != (size_t)-1) ? o->cache
+                                                                  : ws_default_cache();
+    const int direct = o ? o->direct : -1;
+    if (ws_open_model(&s->ws, model_path, chunk, direct, cache, s->m.g.n_expert > 0) != 0) {
+        snprintf(err, errcap, "cannot open the weight store for %s", model_path);
+        session_close(s);
+        return NULL;
+    }
+    /* the profile line names the cpu count from the affinity mask, so it goes
+     * out before ws_set_threads pins the caller to one cpu */
+    {
+        char prof[256];
+        mh_profile_describe(&s->m, prof, sizeof prof);
+        MH_LOG("%s", prof);
+    }
+    ws_set_threads(&s->ws, (o && o->threads > 0) ? o->threads : mh_profile_threads(&s->m));
+    mh_mem_plan_report();   /* one line: the total and the three shares */
+    mh_set_i8_tilet(mh_profile_tile_tokens(&s->m));
+    mh_set_i8_lv2(mh_profile_i8_level2(&s->m));
+    ws_set_pool_min(mh_profile_pool_min(&s->m));
+    ws_set_batch_min(mh_profile_batch_min(&s->m));
+    ws_set_batch_max(mh_profile_batch_max(&s->m));
+
+    int nc = (o && o->n_ctx > 0) ? o->n_ctx : (int)s->m.g.n_ctx;
+    if (nc <= 0) nc = 2048;
+    if (s->m.g.n_ctx > 0 && nc > (int)s->m.g.n_ctx) nc = (int)s->m.g.n_ctx;
+    if (nc < 128) nc = 128;
+
+    /* The model says what one token of cache costs; the plan says how much it
+     * may have. With no length asked for, open the longest that fits, so a long
+     * turn stops at a length the machine chose and not at a late failure. */
+    /* A compressed latent is used only when the float one cannot reach the
+     * model's own limit inside the plan. */
+    const int kvq8 = mh_kv_q8_wanted(&s->m);
+    mh_kv_set_q8(kvq8);
+    if (kvq8) {
+        const size_t allowed = mh_mem_plan_kv_allowed();
+        MH_LOG("k/v: the float cache needs %.0f MiB at the model's %d tokens and the plan "
+               "allows %.0f MiB, so the latent rows are stored as q8 (%.1f KiB per token)",
+               (double)(mh_kv_bytes_per_token(&s->m) *
+                        (size_t)(s->m.g.n_ctx > 0 ? s->m.g.n_ctx : 1)) / 1048576.0,
+               (int)s->m.g.n_ctx, (double)allowed / 1048576.0,
+               (double)mh_kv_bytes_per_token_mode(&s->m, 1) / 1024.0);
+    }
+    if (!o || o->n_ctx <= 0) {
+        const size_t allowed = mh_mem_plan_kv_allowed();
+        const int asked = nc;
+        size_t per = 0;
+        /* the plan counts two bytes per value where the half store will be on,
+         * so the length it picks uses all of the memory it may take */
+        nc = mh_kv_ctx_fit(&s->m, kvq8, allowed, nc, &per);
+        if (nc != asked)
+            MH_LOG("ctx %d tokens: one token needs %.1f KiB of cache, the plan allows "
+                   "%.0f MiB, the model's own limit is %d%s", nc, (double)per / 1024.0,
+                   (double)allowed / 1048576.0, asked,
+                   mh_kv_bytes_per_token_ctx(&s->m, kvq8, nc) <
+                           mh_kv_bytes_per_token_mode(&s->m, kvq8)
+                       ? " (rows as 16-bit halves)" : "");
+    }
+
+    if (fwd_init(&s->c, &s->m, &s->ws, g_be, nc) != 0) {
+        snprintf(err, errcap, "cannot allocate the context (%d tokens)", nc);
+        session_close(s);
+        return NULL;
+    }
+    fwd_set_batch(&s->c, g_batch_max);
+
+    s->cap_ids = s->c.n_ctx + 8;
+    s->ids = mh_alloc(sizeof(int) * (size_t)s->cap_ids);
+    if (!s->ids) {
+        snprintf(err, errcap, "out of memory for the token history");
+        session_close(s);
+        return NULL;
+    }
+    find_stop_ids(s);
+    return s;
+}
+
+void session_close(mh_session *s)
+{
+    if (!s) return;
+    if (s->ids) free(s->ids);
+    free(s->conv);
+    free(s->conv_ids);
+    free(s->conv_marks);
+    if (s->has_mm) mmproj_close(&s->mm);
+    if (s->c.n_ctx > 0) fwd_free(&s->c);
+    if (s->ws.fd >= 0) ws_close(&s->ws);
+    if (s->tok) tok_free(s->tok);
+    if (s->m.g.n_tensors > 0) mh_model_free(&s->m);
+    pthread_mutex_destroy(&s->gen_mu);
+    free(s);
+}
+
+/* --- chat templates -------------------------------------------------------- */
+
+typedef enum { TPL_CHATML, TPL_GEMMA, TPL_GEMMA4, TPL_MISTRAL, TPL_DEEPSEEK, TPL_KIMI,
+               TPL_LFM3 } tpl;
+
+/* Does the vocabulary carry this exact piece? tok_lookup() only knows the
+ * control tokens, and [INST] is an ordinary one on the Mistral family. The scan
+ * is 131k strcmp on the first call and cached after it. */
+static int tok_has_piece(const mh_tokenizer *t)
+{
+    static const mh_tokenizer *seen;
+    static int have;
+    if (!t) return 0;
+    if (seen == t) return have;
+    seen = t;
+    have = 0;
+    const int n = tok_vocab_size(t);
+    for (int i = 0; i < n; i++) {
+        const char *p = tok_piece(t, i);
+        if (p && strcmp(p, "[INST]") == 0) { have = 1; break; }
+    }
+    return have;
+}
+
+static const char *const tpl_names[] = {
+    "chatml", "gemma", "gemma-4", "mistral", "deepseek", "kimi", "lfm3"
+};
+
+static tpl tpl_pick(const char *a, const mh_tokenizer *tok)
+{
+    if (!a) return TPL_CHATML;
+    /* gemma 4 dropped <start_of_turn> for <|turn> ... <turn|> */
+    if (strstr(a, "gemma"))
+        return tok_lookup(tok, "<|turn>") >= 0 ? TPL_GEMMA4 : TPL_GEMMA;
+    /* kimi keeps its own turn tokens, which deepseek2 alone does not have */
+    if (tok_lookup(tok, "<|im_user|>") >= 0) return TPL_KIMI;
+    if (strstr(a, "qwen")) return TPL_CHATML;
+    /* lfm3 speaks chatml, and opens every assistant turn with an empty think
+     * block, the way its own template does */
+    if (strstr(a, "lfm3")) return TPL_LFM3;
+    if (strstr(a, "mistral")) return TPL_MISTRAL;
+    /* Devstral is llama arch but takes the Mistral prompt, and its vocabulary
+     * carries the [INST] token; Llama 3 has no such token and keeps its own */
+    if (strstr(a, "llama") && tok_has_piece(tok)) return TPL_MISTRAL;
+    if (strstr(a, "deepseek")) return TPL_DEEPSEEK;
+    if (strstr(a, "llama")) return TPL_DEEPSEEK;
+    return TPL_CHATML;
+}
+
+static tpl pick_tpl(const mh_session *s) { return tpl_pick(s->m.g.arch, s->tok); }
+
+/* the template this model would be given, for --inspect: the metadata decides
+ * it, and this is how a reader checks that the choice is right */
+const char *session_tpl_name(const char *arch, const mh_tokenizer *tok)
+{
+    return tpl_names[tpl_pick(arch, tok)];
+}
+
+/* The one place where a conversation becomes text. Every family is written
+ * here, so the window, the agent and --chat all speak the format the file was
+ * trained on. The family is a parameter, not a lookup, so a check can render any
+ * family without a model: that is what keeps the chat path from going back to a
+ * raw prompt without a test noticing. */
+static void render_tpl(tpl which, const char *system, const mh_msg *msgs, int n,
+                       char *out, size_t cap)
+{
+    size_t o = 0;
+    out[0] = 0;
+#define APP(...) do {                                                     \
+        int w = snprintf(out + o, o < cap ? cap - o : 0, __VA_ARGS__);     \
+        if (w > 0) o += (size_t)w;                                        \
+        if (o >= cap) o = cap ? cap - 1 : 0;                               \
+    } while (0)
+
+    switch (which) {
+    case TPL_GEMMA4:
+        /* <bos> is added with the prompt, so it is not part of this text */
+        if (system && *system) APP("<|turn>system\n%s<turn|>\n", system);
+        for (int i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            if (strcmp(role, "assistant") == 0)
+                APP("<|turn>model\n%s<turn|>\n", msgs[i].content ? msgs[i].content : "");
+            else
+                APP("<|turn>user\n%s<turn|>\n", msgs[i].content ? msgs[i].content : "");
+        }
+        APP("<|turn>model\n");
+        break;
+    case TPL_GEMMA:
+        if (system && *system) APP("<start_of_turn>user\n%s\n<end_of_turn>\n", system);
+        for (int i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            if (strcmp(role, "assistant") == 0)
+                APP("<start_of_turn>model\n%s<end_of_turn>\n", msgs[i].content ? msgs[i].content : "");
+            else
+                APP("<start_of_turn>user\n%s<end_of_turn>\n", msgs[i].content ? msgs[i].content : "");
+        }
+        APP("<start_of_turn>model\n");
+        break;
+    case TPL_MISTRAL: {
+        if (system && *system) APP("[INST] %s [/INST]\n", system);
+        for (int i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            if (strcmp(role, "assistant") == 0) APP(" %s</s>\n", msgs[i].content ? msgs[i].content : "");
+            else if (i == n - 1) APP("[INST] %s [/INST]", msgs[i].content ? msgs[i].content : "");
+            else APP("[INST] %s [/INST]", msgs[i].content ? msgs[i].content : "");
+        }
+        break;
+    }
+    case TPL_KIMI: {
+        /* the template always opens with a system turn, even an empty one */
+        if (system && *system)
+            APP("<|im_system|>system<|im_middle|>%s<|im_end|>", system);
+        else
+            APP("<|im_system|>system<|im_middle|>You are a helpful assistant<|im_end|>");
+        for (int i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            if (strcmp(role, "assistant") == 0)
+                APP("<|im_assistant|>assistant<|im_middle|>%s<|im_end|>",
+                    msgs[i].content ? msgs[i].content : "");
+            else
+                APP("<|im_user|>user<|im_middle|>%s<|im_end|>",
+                    msgs[i].content ? msgs[i].content : "");
+        }
+        /* The model writes its reasoning inside ◁think▷ ... ◁/think▷, and the
+         * model card says an engine must not open that block: the model writes
+         * the marker itself. A prefill here used to hide a prompt that was one
+         * token off (a bos the model never saw in training), so the turn ends
+         * at the assistant prefix and the model starts the block on its own. */
+        APP("<|im_assistant|>assistant<|im_middle|>");
+        break;
+    }
+    case TPL_DEEPSEEK: {
+        /* The file's own template (tokenizer_config.json). It has no system
+         * marker: the system text is written as it stands, and a turn with no
+         * system message opens with the default line instead. Every answer
+         * ends with <|EOT|>, which is the token the model was trained to stop
+         * on. The earlier form here wrote "### System:" and no <|EOT|>, so the
+         * model saw a prompt it never met in training. */
+        if (system && *system)
+            APP("%s", system);
+        else
+            APP("You are an AI programming assistant, utilizing the Deepseek Coder model, "
+                "developed by Deepseek Company, and you only answer questions related to "
+                "computer science. For politically sensitive questions, security and privacy "
+                "issues, and other non-computer science questions, you will refuse to answer\n");
+        for (int i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            if (strcmp(role, "assistant") == 0)
+                APP("### Response:\n%s\n<|EOT|>\n", msgs[i].content ? msgs[i].content : "");
+            else APP("### Instruction:\n%s\n", msgs[i].content ? msgs[i].content : "");
+        }
+        APP("### Response:\n");
+        break;
+    }
+    case TPL_LFM3:
+        if (system && *system) APP("<|im_start|>system\n%s<|im_end|>\n", system);
+        for (int i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            APP("<|im_start|>%s\n%s<|im_end|>\n", role, msgs[i].content ? msgs[i].content : "");
+        }
+        /* its own template closes the thought block before the answer */
+        /* no newline after the block: llama.cpp drops a trailing one, and the
+         * prompt has to have the same ids on both engines to compare them */
+        APP("<|im_start|>assistant\n<" "think></" "think>");
+        break;
+    case TPL_CHATML:
+    default:
+        if (system && *system) APP("<|im_start|>system\n%s<|im_end|>\n", system);
+        for (int i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            APP("<|im_start|>%s\n%s<|im_end|>\n", role, msgs[i].content ? msgs[i].content : "");
+        }
+        APP("<|im_start|>assistant\n");
+        break;
+    }
+#undef APP
+}
+
+/* Render one named family, for the check in --toolcheck. Returns 0, or -1 when
+ * the name is not one of the families this engine writes. */
+int session_render_family(const char *family, const char *system, const mh_msg *msgs, int n,
+                          char *out, size_t cap)
+{
+    const size_t nfam = sizeof tpl_names / sizeof tpl_names[0];
+    for (size_t i = 0; i < nfam; i++) {
+        if (family && strcmp(family, tpl_names[i]) == 0) {
+            render_tpl((tpl)i, system, msgs, n, out, cap);
+            return 0;
+        }
+    }
+    if (out && cap) out[0] = 0;
+    return -1;
+}
+
+void session_render(mh_session *s, const char *system, const mh_msg *msgs, int n,
+                    char *out, size_t cap)
+{
+    render_tpl(pick_tpl(s), system, msgs, n, out, cap);
+}
+
+/* --- one turn -------------------------------------------------------------- */
+
+static int append_ids(mh_session *s, const int *ids, int n)
+{
+    if (s->n_ids + n > s->cap_ids) return -1;
+    memcpy(s->ids + s->n_ids, ids, sizeof(int) * (size_t)n);
+    s->n_ids += n;
+    return 0;
+}
+
+static int is_stop(const mh_session *s, int id)
+{
+    for (int i = 0; i < s->n_stop; i++) if (s->stop_ids[i] == id) return 1;
+    return 0;
+}
+
+/* The ids of one prompt, reusing the ids of the last one.
+ *
+ * tok_encode cuts the text at every control token and encodes each run in
+ * between on its own, so the ids of "A" followed by "B" are the ids of A then
+ * the ids of B, as long as the cut sits on a control token. The marks of the
+ * last prompt say where those cuts are and how many ids come before each, so a
+ * turn keeps the ids of the shared part and tokenizes only the text after the
+ * last shared mark. A chat grows by adding messages, so that rest is the new
+ * message, not the whole log.
+ *
+ * When the text changed anywhere before that mark (the log was trimmed, a new
+ * system prompt was typed), the mark is not there and the full encode runs. The
+ * ids are the same either way: MH_SESSION_VERIFY=1 encodes both and says so. */
+static int encode_prompt(mh_session *s, const char *text, int add_bos, int **out)
+{
+    const size_t len = strlen(text);
+    const size_t cap = len + 16;
+    int *ids = malloc(sizeof(int) * cap);
+    mh_tok_mark *marks = malloc(sizeof(mh_tok_mark) * MH_CONV_MARKS);
+    if (!ids || !marks) { free(ids); free(marks); return -1; }
+    int np = 0, nmarks = 0, reused = 0;
+    size_t cut = 0;
+    int keep = 0, kmarks = 0;
+
+    if (s->conv_ok && s->conv && !getenv("MH_SESSION_NO_CACHE")) {
+        size_t common = 0;
+        const size_t lim = len < s->conv_len ? len : s->conv_len;
+        while (common < lim && text[common] == s->conv[common]) common++;
+        int mi = -1;
+        for (int i = 0; i < s->conv_n_marks; i++) {
+            if (s->conv_marks[i].off > common) break;
+            mi = i;
+        }
+        if (mi >= 0 && s->conv_marks[mi].n_ids <= s->conv_n &&
+            s->conv_marks[mi].n_ids < (int)cap) {
+            cut = s->conv_marks[mi].off;
+            keep = s->conv_marks[mi].n_ids;
+            kmarks = mi;
+            reused = 1;
+        }
+    }
+    if (reused) {
+        memcpy(ids, s->conv_ids, sizeof(int) * (size_t)keep);
+        memcpy(marks, s->conv_marks, sizeof(mh_tok_mark) * (size_t)kmarks);
+        np = keep;
+        nmarks = kmarks;
+        int got_marks = 0;
+        int got = tok_encode_marked(s->tok, text + cut, ids + np, (int)(cap - (size_t)np),
+                                    marks + nmarks, MH_CONV_MARKS - nmarks, &got_marks);
+        for (int i = 0; i < got_marks; i++) {
+            marks[nmarks + i].off += cut;
+            marks[nmarks + i].n_ids += np;
+        }
+        nmarks += got_marks;
+        np += got;
+        if (getenv("MH_SESSION_DEBUG"))
+            printf("[session] prompt %d tokens: %d kept, %d new after byte %zu\n",
+                   np, keep, got, cut);
+    } else {
+        np = tok_encode_marked(s->tok, text, ids, (int)cap, marks, MH_CONV_MARKS, &nmarks);
+        if (getenv("MH_SESSION_DEBUG"))
+            printf("[session] prompt %d tokens: full encode (%d control marks, "
+                   "cache %s)\n", np, nmarks, s->conv_ok ? "on" : "off");
+    }
+    /* --no-bos keeps the prompt exactly as the text tokenizes. A reused prompt
+     * already carries the bos token and the shifted marks of the last turn. */
+    if (add_bos && !reused && np > 0 && (size_t)np < cap) {
+        memmove(ids + 1, ids, sizeof(int) * (size_t)np);
+        ids[0] = tok_bos(s->tok);
+        np++;
+        for (int i = 0; i < nmarks; i++) marks[i].n_ids++;
+    }
+
+    if (getenv("MH_SESSION_VERIFY")) {
+        int *full = malloc(sizeof(int) * cap);
+        int nf = full ? tok_encode(s->tok, text, full, (int)cap) : -1;
+        if (nf > 0 && add_bos && (size_t)nf < cap) {
+            memmove(full + 1, full, sizeof(int) * (size_t)nf);
+            full[0] = tok_bos(s->tok);
+            nf++;
+        }
+        int same = nf >= 0 && nf == np && memcmp(full, ids, sizeof(int) * (size_t)np) == 0;
+        printf("[session] verify: %s, %d tokens, %s\n", same ? "match" : "MISMATCH", np,
+               reused ? "incremental" : "full encode");
+        fflush(stdout);
+        free(full);
+    }
+
+    /* keep this prompt for the next turn */
+    free(s->conv);
+    free(s->conv_ids);
+    free(s->conv_marks);
+    s->conv = malloc(len + 1);
+    s->conv_ids = malloc(sizeof(int) * (size_t)(np > 0 ? np : 1));
+    s->conv_marks = malloc(sizeof(mh_tok_mark) * MH_CONV_MARKS);
+    if (s->conv && s->conv_ids && s->conv_marks) {
+        memcpy(s->conv, text, len + 1);
+        s->conv_len = len;
+        memcpy(s->conv_ids, ids, sizeof(int) * (size_t)np);
+        s->conv_n = np;
+        memcpy(s->conv_marks, marks, sizeof(mh_tok_mark) * (size_t)nmarks);
+        s->conv_n_marks = nmarks;
+        s->conv_ok = nmarks > 0;
+    } else {
+        conv_clear(s);
+    }
+    free(marks);
+    *out = ids;
+    return np;
+}
+
+int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
+                float top_p, int greedy, const mh_gen_cb *cb, mh_stats *st,
+                char *reply, size_t replycap, char *err, size_t errcap)
+{
+    if (st) memset(st, 0, sizeof *st);
+    if (reply && replycap) reply[0] = 0;
+    if (!s) return -1;
+    if (pthread_mutex_trylock(&s->gen_mu) != 0) {
+        snprintf(err, errcap, "the engine is busy with another turn");
+        return -1;
+    }
+    s->busy = 1;
+    s->cancel = 0;
+    int rc = -1;
+
+    /* the prompt is as long as the conversation, so its buffer follows the
+     * text instead of stopping at one fixed number of tokens */
+    mh_vl_prompt vq;
+    memset(&vq, 0, sizeof vq);
+    int *prompt_ids = NULL;
+    const int with_img = s->has_mm && s->image[0] != 0;
+    /* --no-bos keeps the prompt exactly as the text tokenizes, so a comparison
+     * with another engine starts from the same ids */
+    const int add_bos = s->no_bos ? 0 : s->m.g.add_bos;
+    int np = 0;
+    if (s->image[0] && !s->has_mm) {
+        snprintf(err, errcap, "an image is set, but no projector is attached; give "
+                              "a projector file (/mmproj <file>)");
+        goto out;
+    }
+    if (with_img) {
+        /* the image rows come from the tower, once per turn: an image costs a
+         * few seconds, so it is not kept between turns */
+        const double ti = now_s();
+        if (mh_vl_prompt_build(&s->mm, s->tok, prompt, s->image, s->max_pixels,
+                               add_bos, &vq, err, errcap) != 0) {
+            if (err && !err[0]) snprintf(err, errcap, "cannot prepare the image");
+            goto out;
+        }
+        prompt_ids = vq.ids;
+        np = vq.n;
+        MH_LOG("image: %s, %d rows, %.1f s", s->image, vq.n_tokens, now_s() - ti);
+    } else {
+        /* the ids of the part the last prompt already covered are kept */
+        np = encode_prompt(s, prompt, add_bos, &prompt_ids);
+        if (np < 0) {
+            snprintf(err, errcap, "out of memory for the prompt");
+            goto out;
+        }
+    }
+    if (np <= 0) {
+        snprintf(err, errcap, "the prompt tokenizes to nothing");
+        goto out;
+    }
+    if (np + 2 >= s->c.n_ctx) {
+        snprintf(err, errcap, "the prompt alone does not fit the %d token context", s->c.n_ctx);
+        rc = -2;
+        goto out;
+    }
+    /* a turn that would run past the end just stops there: the GUI asks for a
+     * default length, not for a promise */
+    if (np + max_tokens + 2 > s->c.n_ctx) max_tokens = s->c.n_ctx - np - 2;
+
+    /* keep the longest prefix the kv cache already holds. A turn with an image
+     * starts from zero: the image puts new rows in the cache, and they would
+     * not match rows left there by an earlier image. */
+    int from = 0;
+    if (!with_img) {
+        int keep = 0;
+        while (keep < np && keep < s->n_ids && s->ids[keep] == prompt_ids[keep]) keep++;
+        if (getenv("MH_SESSION_DEBUG")) {
+            printf("[session] prompt %d tokens, first %d, kept %d of %d in the kv cache\n",
+                   np, np > 0 ? prompt_ids[0] : -1, keep, s->n_ids);
+            fflush(stdout);
+        }
+        /* The logits of the last prompt token come out of the forward pass, and
+         * the kv cache does not keep them. So at least one token is always
+         * prefilled: when the whole prompt is already cached, it is the last
+         * one. */
+        from = keep >= np ? np - 1 : keep;
+        if (from < 0) from = 0;
+        if (from < s->n_ids) s->n_ids = from;
+    } else {
+        s->n_ids = 0;
+    }
+    s->pos = from;
+    s->rpos = from;
+
+    if (cb && cb->on_status) cb->on_status(cb->ud, from > 0 ? "prefill (prefix kept)" : "prefill");
+    double t0 = now_s();
+    uint64_t db0 = 0, dr0 = 0, rb0 = 0, rn0 = 0;
+    ws_stats_io(&s->ws, &db0, &dr0, &rb0, &rn0);
+    double k0 = s->ws.compute_seconds, w0 = s->ws.wait_seconds;
+
+    /* A streamed file pays one pass over the weights for every slice, so the
+     * whole prompt goes in one slice when it fits (fwd_prompt_slice). */
+    int slice = fwd_prompt_slice(&s->c, np - from);
+    if (slice != s->c.bat && fwd_set_batch(&s->c, slice) != 0) {
+        rc = -2;
+        snprintf(err, errcap, "cannot set the prompt slice to %d", slice);
+        goto out;
+    }
+
+    float *logits = NULL;
+    for (int d = from; d < np; d += s->c.bat) {
+        int k = np - d;
+        if (k > s->c.bat) k = s->c.bat;
+        mh_fwd_vl v;
+        const mh_fwd_vl *vp = NULL;
+        const float *dptr[MH_MMPROJ_MAX_DEEP];
+        if (with_img) {
+            memset(&v, 0, sizeof v);
+            v.is_img = vq.is_img + d;
+            v.embd = vq.embd + (size_t)d * (size_t)s->c.n_embd;
+            v.pos3 = vq.pos3 + 3 * d;
+            v.n_deep = vq.n_deep;
+            for (int q = 0; q < vq.n_deep; q++)
+                dptr[q] = vq.deep[q] + (size_t)d * (size_t)s->c.n_embd;
+            v.deep = dptr;
+            vp = &v;
+        }
+        if (fwd_forward_vl(&s->c, prompt_ids + d, k, s->pos, vp, &logits) != 0) {
+            snprintf(err, errcap, "forward failed at position %d", s->pos);
+            goto out;
+        }
+        if (append_ids(s, prompt_ids + d, k) != 0) {
+            snprintf(err, errcap, "token history overflow");
+            goto out;
+        }
+        s->pos += k;
+    }
+    double t_prefill = now_s() - t0;
+    s->rpos = with_img ? vq.next_pos : s->pos;
+
+    mh_sampler smp;
+    sampler_init(&smp, s->seed);
+    smp.temp = greedy ? 0.0f : temp;
+    smp.top_p = top_p;
+    smp.top_k = s->top_k;
+    /* a greedy turn takes the top token, so it carries no repeat penalty: the
+     * penalty would decide a close step that llama.cpp leaves to the logits */
+    smp.repeat_penalty = greedy ? 1.0f : s->repeat_penalty;
+
+    if (cb && cb->on_status) cb->on_status(cb->ud, "decode");
+    double t1 = now_s();
+    int recent[64];
+    int n_recent = 0;
+    size_t ro = 0;
+    int n_out = 0, cut = 0;
+    for (int i = 0; i < max_tokens && s->pos < s->c.n_ctx; i++) {
+        if (s->cancel) { rc = -3; break; }
+        int id = sampler_pick(&smp, logits, s->m.n_vocab, recent, n_recent);
+        if (is_stop(s, id)) break;
+        const int ctl = s->m.g.tok_types && s->m.g.tok_types[id] == 3;
+        if (!ctl && cb && cb->on_token) {
+            char buf[512];
+            size_t nb = tok_text(s->tok, id, buf, sizeof buf);
+            if (nb > 0) {
+                if (reply && ro + nb + 1 < replycap) {
+                    memcpy(reply + ro, buf, nb);
+                    ro += nb;
+                    reply[ro] = 0;
+                } else if (reply && !cut) {
+                    /* say it once instead of returning a short reply as if it
+                     * were the whole one */
+                    cut = 1;
+                    MH_LOG("the reply is cut at %zu bytes: the caller's buffer is full",
+                           replycap);
+                }
+                cb->on_token(cb->ud, buf);
+            }
+        }
+        n_out++;
+        /* the penalty window is the last 64 tokens: the oldest leaves when the
+         * window is full, so a long reply is still penalised near its end */
+        if (n_recent < 64) recent[n_recent++] = id;
+        else {
+            memmove(recent, recent + 1, sizeof(int) * 63);
+            recent[63] = id;
+        }
+        if (s->pos + 1 >= s->c.n_ctx) break;
+        int p3[3] = { s->rpos, s->rpos, s->rpos };
+        mh_fwd_vl dv;
+        memset(&dv, 0, sizeof dv);
+        dv.pos3 = p3;
+        if (fwd_forward_vl(&s->c, &id, 1, s->pos, &dv, &logits) != 0) break;
+        s->rpos++;
+        if (s->pos < s->cap_ids) s->ids[s->n_ids++] = id;
+        s->pos++;
+    }
+    double t_decode = now_s() - t1;
+    if (rc == -1) rc = 0;
+
+    if (st) {
+        uint64_t db = 0, dr = 0, rb = 0, rn = 0;
+        ws_stats_io(&s->ws, &db, &dr, &rb, &rn);
+        st->n_prompt = np;
+        st->n_tokens = n_out;
+        st->prefill_s = t_prefill;
+        st->decode_s = t_decode;
+        st->tok_s = t_decode > 0.0 ? (double)n_out / t_decode : 0.0;
+        st->kernel_s = s->ws.compute_seconds - k0;
+        st->wait_s = s->ws.wait_seconds - w0;
+        st->disk_gib = (double)(db - db0) / 1073741824.0;
+        st->rss_mib = (double)mh_rss_bytes() / 1048576.0;
+        st->cancelled = rc == -3;
+    }
+    if (cb && cb->on_status) cb->on_status(cb->ud, "idle");
+
+out:
+    mh_vl_prompt_free(&vq);
+    if (!with_img) free(prompt_ids);
+    s->busy = 0;
+    pthread_mutex_unlock(&s->gen_mu);
+    return rc;
+}

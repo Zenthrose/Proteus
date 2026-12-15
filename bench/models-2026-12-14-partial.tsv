@@ -1,0 +1,11 @@
+# per-model baseline, 2026-12-14 19:14
+model	file	prefill_s	prefill_tok_s	decode_tok_s	tok_s	how_held	read_path	cache_state	backend	rss_mib
+# run 19:14: cores 0-11, threads 8, isa auto, cache auto, decode 32 tokens, 1 run(s)
+qwen3vl-8B	Models/Qwen3VL-8B-Instruct-Q4_K_M.gguf	4.54	9.0	0.69	0.69	streamed	direct	cold	avx2	1555.8000
+# run 19:15: cores 0-11, threads 8, isa auto, cache auto, decode 32 tokens, 1 run(s)
+qwen2.5-14B	Models/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf	10.88	3.8	0.36	0.36	streamed	direct	cold	avx2	1569.0000
+# run 19:17: cores 0-11, threads 8, isa auto, cache auto, decode 32 tokens, 1 run(s)
+devstral-24B	Models/mistralai_Devstral-Small-2505-Q4_K_M.gguf	15.70	2.7	0.19	0.19	streamed	direct	cold	avx2	1728.6000
+
+# these three rows are the re-run that measured cache_state for the
+# baseline rows above; the numbers in models-2026-12-14.tsv are from 17:55

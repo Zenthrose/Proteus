@@ -1,0 +1,103 @@
+/* session.h - one loaded model, kept warm, and the API the GUI calls.
+ *
+ * The CLI opens a file, runs, and exits. The GUI must not pay the open cost
+ * again for every turn, so this holds the model, the weight store, the context
+ * and the tokenizer open, and reuses the kv cache by prefix between turns.
+ */
+#ifndef MH_SESSION_H
+#define MH_SESSION_H
+
+#include <stddef.h>
+#include "model/tokenizer.h"
+
+typedef struct mh_session mh_session;
+
+/* numbers for one turn, and one line for the head up display */
+typedef struct {
+    int    n_prompt, n_tokens;
+    double prefill_s, decode_s, tok_s;   /* tok_s is decode tokens per second */
+    double kernel_s, wait_s, disk_gib, rss_mib;
+    int    cancelled;
+} mh_stats;
+
+typedef struct {
+    void (*on_token)(void *ud, const char *text);        /* display text only */
+    void (*on_status)(void *ud, const char *what);       /* "prefill" "decode" */
+    void *ud;
+} mh_gen_cb;
+
+typedef struct {
+    const char *role;      /* "system" "user" "assistant" */
+    const char *content;
+} mh_msg;
+
+/* What the session takes from the command line. Every field is optional: 0 or
+ * -1 means "the engine's own rule", the same rule the one shot path uses. */
+typedef struct {
+    int    n_ctx;       /* 0: the longest context the memory plan can hold */
+    int    threads;     /* 0: the model's profile */
+    size_t chunk;       /* 0: the model and disk decide */
+    size_t cache;       /* 0 or (size_t)-1: the memory plan decides */
+    int    direct;      /* -1: pick from the file size, 0: buffered, 1: O_DIRECT */
+    float  rope_scale;  /* >0: override the file's linear rope scale */
+    int    no_bos;      /* 1: never add the bos token, even when the file asks */
+    int    top_k;       /* 0: 40 */
+    float  repeat_penalty;  /* 0: 1.05, and 1.0 for a greedy turn */
+    unsigned seed;      /* 0: 1234 */
+} mh_session_opts;
+
+/* n_ctx 0 means the longest context the memory plan can hold. threads 0 means
+ * auto. This is session_open_opts with every field left at its default. */
+mh_session *session_open(const char *model_path, int n_ctx, int threads,
+                         char *err, size_t errcap);
+mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
+                              char *err, size_t errcap);
+void        session_close(mh_session *s);
+const char *session_model(const mh_session *s);
+const char *session_arch(const mh_session *s);
+const char *session_backend(const mh_session *s);
+int         session_ctx(const mh_session *s);
+/* tokens the text takes in this model's tokenizer; -1 when it cannot be sized */
+int         session_token_count(mh_session *s, const char *text);
+/* The same count, but it stops as soon as the text is known to be over
+ * `limit`, so the answer is only exact up to limit + 1. A caller that asks
+ * "does this fit" gets the same verdict and pays for less of a long text. */
+int         session_token_count_upto(mh_session *s, const char *text, int limit);
+int         session_threads(const mh_session *s);
+
+/* Render the conversation in this file's own template, ending with the
+ * assistant marker, ready to tokenize. */
+const char *session_tpl_name(const char *arch, const mh_tokenizer *tok);
+void session_render(mh_session *s, const char *system, const mh_msg *m, int n,
+                    char *out, size_t cap);
+/* Render one family by name ("chatml", "gemma", "gemma-4", "mistral",
+ * "deepseek", "kimi") with no model open. 0, or -1 for an unknown name.
+ * --toolcheck uses it to pin what each family writes. */
+int session_render_family(const char *family, const char *system, const mh_msg *m, int n,
+                          char *out, size_t cap);
+/* Template without an assistant marker: for a task prompt that the caller
+ * finishes with its own instruction. Not used by the GUI chat. */
+
+/* Attach the vision half of a VL model (an mmproj file). The rows it makes must
+ * be as wide as this model's embedding, or the file is refused. */
+int         session_set_mmproj(mh_session *s, const char *path, char *err, size_t errcap);
+int         session_has_vision(const mh_session *s);
+/* The image the next turn sends. A prompt uses it where it says <image>.
+ * NULL or "" clears it. */
+void        session_set_image(mh_session *s, const char *path);
+const char *session_image(const mh_session *s);
+/* Largest image side budget in pixels for the vision tower (0 = 768 x 768). */
+void        session_set_max_pixels(mh_session *s, int px);
+int         session_max_pixels(const mh_session *s);
+
+/* One turn. Returns 0, -1 on error, -2 when the turn does not fit the context,
+ * -3 when it was cancelled. reply gets the visible text. */
+int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
+                float top_p, int greedy, const mh_gen_cb *cb, mh_stats *st,
+                char *reply, size_t replycap, char *err, size_t errcap);
+void session_cancel(mh_session *s);
+int  session_busy(const mh_session *s);
+/* drop the kept token history, so the next turn prefills from zero */
+void session_reset_history(mh_session *s);
+
+#endif

@@ -1,0 +1,11 @@
+# per-model baseline, 2026-12-10 21:00
+# run 21:00: model rows are the median of 3 runs at these knobs, vision rows are one run each
+1.3B	Models/deepseek-coder-1.3b-instruct.Q4_K_M.gguf	0.88	46.6	12.80	12.80	resident	avx2	966
+gemma-4-E2B	Models/gemma-4-E2B_q4_0-it.gguf	3.02	13.6	5.45	5.45	resident	avx2	3529
+qwen3vl-8B	Models/Qwen3VL-8B-Instruct-Q4_K_M.gguf	5.29	7.8	2.29	2.29	resident	avx2	5027
+kimi-vl-a3b	Models/Kimi-VL-A3B-Thinking-2506.i1-Q4_K_M.gguf	8.44	4.5	1.35	1.35	streamed	avx2	4328
+qwen2.5-14B	Models/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf	12.51	3.3	0.43	0.43	streamed	avx2	4337
+devstral-24B	Models/mistralai_Devstral-Small-2505-Q4_K_M.gguf	21.67	1.9	0.25	0.25	streamed	avx2	4393
+gemma4v	/tmp/vbench.png	vision	5.39	11.9
+qwen3vl	/tmp/vbench.png	vision	24.87	5.8
+kimivl	/tmp/vbench.png	vision	40.28	4.9

@@ -1,0 +1,5 @@
+# per-model baseline, 2026-12-13 22:45
+model	file	prefill_s	prefill_tok_s	decode_tok_s	tok_s	how_held	backend	rss_mib
+# run 22:45: cores 0-3, threads 4, isa auto, cache auto, decode 32 tokens, 3 run(s)
+lfm3-omni-2b-q8	Models/LFM3-Omni-2B-Q8_0.gguf	1.22	32.0	11.27	11.27	resident	avx2	2009.9000
+lfm3-omni-2b-f16	Models/LFM3-Omni-2B-F16.gguf	4.45	8.8	4.03	4.03	resident	avx2	3555.1000

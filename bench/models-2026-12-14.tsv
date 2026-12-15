@@ -1,0 +1,26 @@
+# per-model baseline, 2026-12-14 17:55
+# cache_state: how much of the model file was in the page cache when the run
+# started. warm is 90% or more, cold is 10% or less, partial is between them, and
+# n/a is a resident row, whose weights sit in its own buffer, so the page cache
+# plays no part in it. tools/models.sh records this from the engine line "file in
+# page cache N%", and the read_path column had the same treatment: its parser
+# dropped a trailing comma, so every row said buffered until the streamed rows
+# were checked by hand.
+# For this run: the Kimi file was warm, because 7.2 tok/s over 1.67 GiB per token
+# is memory speed and its 9.82 GiB file was in memory. A warm file can only come
+# through the page cache, so its read_path is buffered, not direct.
+# The three other streamed rows were first marked cold from their read speed
+# alone (2.7 to 3.9 GiB/s is disk speed). They were then measured: each one was
+# run again after this run, one at a time, with the same command, settings and
+# decode length, and each reported 0% of its file in the page cache at open. So
+# cold on those three rows is measured, not inferred.
+model	file	prefill_s	prefill_tok_s	decode_tok_s	tok_s	how_held	read_path	cache_state	backend	rss_mib
+# run 17:55: cores 0-11, threads 8, isa auto, cache auto, decode 32 tokens, 1 run(s)
+1.3B	Models/deepseek-coder-1.3b-instruct.Q4_K_M.gguf	1.12	37.5	26.23	26.23	resident	buffered	n/a	avx2	2026.4000
+gemma-4-E2B	Models/gemma-4-E2B_q4_0-it.gguf	1.05	39.0	8.94	8.94	resident	buffered	n/a	avx2	3539.7000
+qwen3vl-8B	Models/Qwen3VL-8B-Instruct-Q4_K_M.gguf	7.16	5.7	0.76	0.76	streamed	direct	cold	avx2	1961.0000
+kimi-vl-a3b	Models/Kimi-VL-A3B-Thinking-2506.i1-Q4_K_M.gguf	7.03	5.4	7.24	7.24	streamed	buffered	warm	avx2	1721.8000
+qwen2.5-14B	Models/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf	8.03	5.1	0.33	0.33	streamed	direct	cold	avx2	2002.2000
+devstral-24B	Models/mistralai_Devstral-Small-2505-Q4_K_M.gguf	19.54	2.1	0.20	0.20	streamed	direct	cold	avx2	2215.7000
+lfm3-omni-2b-q8	Models/LFM3-Omni-2B-Q8_0.gguf	0.94	41.5	14.55	14.55	resident	buffered	n/a	avx2	2010.1000
+lfm3-omni-2b-f16	Models/LFM3-Omni-2B-F16.gguf	1.81	21.5	5.55	5.55	resident	buffered	n/a	avx2	3555.3000

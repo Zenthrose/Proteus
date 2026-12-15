@@ -1,0 +1,123 @@
+#ifndef MH_GGUF_H
+#define MH_GGUF_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "math/math.h"
+
+typedef struct {
+    char     name[96];
+    int      type;
+    uint32_t n_dims;
+    uint64_t ne[4];
+    uint64_t offset;    /* absolute file offset of the tensor data */
+    size_t   nbytes;
+} mh_tensor;
+
+typedef struct {
+    char arch[32];
+    char path[512];
+    uint32_t n_layer, n_embd, n_ff, n_head, n_head_kv, n_ctx;
+    uint32_t key_length, value_length;   /* per head, 0 when the file omits them */
+    /* latent attention and experts (deepseek2): all 0 in a plain dense file */
+    uint32_t kv_lora, k_mla, v_mla, rope_dim;
+    uint32_t n_expert, n_expert_used, n_ff_exp, n_expert_shared, n_dense;
+    float    expert_scale;
+    int      expert_norm, gating_func;   /* 1 softmax, 2 sigmoid */
+    /* gemma: per layer embeddings, shared kv, sliding window */
+    uint32_t swa_window, shared_kv, ple_dim, k_swa, v_swa, rd_swa;
+    /* lfm3: a hybrid stack. head_count_kv may list one value per layer, with 0
+     * for a gated short convolution layer, and shortconv is its kernel width. */
+    uint32_t shortconv;
+    int     *kv_head;                    /* [n_kv_head] per layer, 0 = conv */
+    int      n_kv_head;
+    uint32_t vision_head_kv;             /* clip.vision.attention.head_count_kv */
+    float    rope_theta_swa, logit_softcap;
+    int     *swa;                        /* [n_layer] 1 = sliding window layer */
+    int      n_swa;
+    float    eps, rope_theta, rope_scale;
+    /* a multimodal rope: one position stream per section, counts in pairs. all
+     * zero for the plain rope every other model uses. */
+    uint32_t rope_sect[4];
+    /* deepstack: the text model takes extra image rows for its first layers */
+    uint32_t n_deepstack;
+    /* multimodal projector (arch "clip"): the vision tower of a VL model */
+    char     mmproj_type[32];
+    int      has_vision;
+    int      has_audio;                  /* gemma keeps an audio tower too */
+    uint32_t vision_image_size, vision_patch, vision_merge, vision_proj_dim;
+    uint32_t vision_scale;               /* gemma4v: the pool window */
+    float    vision_mean[3], vision_std[3], vision_eps;
+    uint32_t alignment;
+    int      n_tokens;
+    char   **tokens;
+    float   *scores;
+    int     *tok_types;
+    int      n_tok_types;               /* entries in tok_types */
+    int      n_merges;
+    char   **merges;
+    int      bos, eos, add_bos;
+    char     tok_model[32];
+    int      n_tensors;
+    mh_tensor *tensors;
+    uint64_t data_start;
+} mh_gguf;
+
+typedef struct {
+    mh_gguf g;
+    int n_vocab;
+    int head_dim;
+    int idx_tok_embd, idx_out_norm, idx_output;
+    int *idx_attn_norm, *idx_attn_q, *idx_attn_k, *idx_attn_v, *idx_attn_out;
+    int *idx_ffn_norm, *idx_ffn_gate, *idx_ffn_up, *idx_ffn_down;
+    int has_bias;   /* qwen2 style attention biases */
+    int *idx_bias_q, *idx_bias_k, *idx_bias_v;
+    /* lfm3: 13 gated short convolution layers between the attention ones. The
+     * conv layer has no k/v; nf_kv is the attention width of its own layer. */
+    int is_lfm3;
+    int *is_conv;        /* [layer] 1 = gated short convolution, not attention */
+    int *nf_kv;          /* [layer] kv heads of its attention, 0 for a conv layer */
+    int *idx_conv_in, *idx_conv_out, *idx_conv_k;   /* [layer] shortconv weights */
+    int *idx_attn_gate;  /* [layer] one gate per head, before the out projection */
+    int *idx_post_attn_norm, *idx_post_ffn_norm;    /* [layer] sandwich norms */
+    int  rot_pairs;      /* rope pairs that turn on a global attention layer */
+
+    int has_qk_norm; /* rmsnorm over each head of q and k, before rope */
+    int *idx_q_norm, *idx_k_norm;
+    int is_mla;      /* latent attention: one compressed k/v per position */
+    int is_moe;      /* routed experts instead of, or after, a dense ffn */
+    int q_dim;       /* width of the q matvec output */
+    int *idx_kv_a, *idx_kb, *idx_vb, *idx_kv_a_norm;
+    int *idx_gate_inp, *idx_gate_inp_bias, *idx_gate_exps, *idx_up_exps, *idx_down_exps;
+    int *idx_gate_sh, *idx_up_sh, *idx_down_sh;
+
+    /* gemma block: every layer has its own head width, ffn width and rope */
+    int is_ple;                  /* per layer token embeddings */
+    int *hd_layer, *ff_layer, *kv_src, *rd_layer;
+    float *theta_layer, *layer_scale;
+    int max_hd, max_ff, max_qdim;
+    int idx_ple_tok, idx_ple_proj, idx_ple_norm, idx_rope_freqs;
+    int *idx_layer_scale;
+    int *idx_post_attn, *idx_post_ffw, *idx_post_ple, *idx_inp_gate, *idx_proj;
+    float embd_scale, logit_softcap;
+    int act_gelu;
+} mh_model;
+
+int  gguf_load(mh_gguf *g, const char *path, char *err, size_t errcap);
+void gguf_free(mh_gguf *g);
+const mh_tensor *gguf_find(const mh_gguf *g, const char *name);
+
+int  mh_model_load(mh_model *m, const char *path, char *err, size_t errcap);
+void mh_model_free(mh_model *m);
+
+/* our own GGUF writer, used to build the tiny test model */
+/* style 0: a llama block. style 1: latent attention and routed experts, the
+ * shape of deepseek2, so the new math meets the double reference too. */
+int gguf_write_test_model(const char *path, uint32_t seed, int style, char *err, size_t errcap);
+
+/* a tiny lfm3vl projector: a patchifier, one conv layer, one attention layer and
+ * the 2x2 merge. It is not a language model and holds no tokenizer. */
+int gguf_write_test_mmproj(const char *path, uint32_t seed, char *err, size_t errcap);
+
+#endif

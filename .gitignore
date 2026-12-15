@@ -1,0 +1,15 @@
+# build output
+build/
+proteus
+*.o
+*.d
+
+# models are large, keep them out of the repo
+Models/
+
+# archives and the agent's own state
+archive/
+.freebuff/
+
+# local settings
+gui.conf
