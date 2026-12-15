@@ -343,6 +343,152 @@ static int selftest_slot_pin(void)
     return failures;
 }
 
+/* --- adaptive residency: promotion, demotion and the budget cap ------------
+ *
+ * The adaptive layer is driven by matvec feedback: a streamed whole tensor is
+ * promoted only after it shows reuse plus real disk wait, and a promoted tensor
+ * is demoted after eight unused passes. These paths were only covered by real
+ * model smoke runs before. This check drives ws_adapt_note and ws_warm_flush
+ * directly on a small streaming file so the conditions are deterministic.
+ * It also checks that promotion stops at hot_budget and at the 128 MiB copy cap
+ * for one pass, and that a demoted tensor can be promoted again after reset. */
+static int selftest_adapt(void)
+{
+    printf("== adaptive residency: promotion, demotion and budget cap ==\n");
+    const size_t chunk = 64u << 10;
+    const size_t file_bytes = 512u << 10;
+    const size_t n = 64u << 10;
+    const uint64_t off1 = 64u << 10, off2 = 192u << 10;
+    char path[256];
+    snprintf(path, sizeof path, "/tmp/mh_adapt_%ld.bin", (long)getpid());
+
+    unsigned char *truth = mh_alloc(file_bytes);
+    if (!truth) { MH_ERR("adaptive test: out of memory"); return 1; }
+    uint32_t s = 20261215u;
+    for (size_t i = 0; i < file_bytes; i++) {
+        s = s * 1664525u + 1013904223u;
+        truth[i] = (unsigned char)(s >> 24);
+    }
+    if (mh_write_file(path, truth, file_bytes) != 0) {
+        MH_ERR("adaptive test: cannot write %s", path);
+        mh_free(truth);
+        return 1;
+    }
+
+    mh_ws ws;
+    mh_ws_no_resident = 1;
+    const int opened = ws_open(&ws, path, chunk, 0, 0) == 0;
+    mh_ws_no_resident = 0;
+    if (!opened) {
+        MH_ERR("adaptive test: cannot open %s", path);
+        mh_free(truth);
+        unlink(path);
+        return 1;
+    }
+
+    mh_tensor t1, t2;
+    memset(&t1, 0, sizeof t1);
+    memset(&t2, 0, sizeof t2);
+    t1.type = t2.type = MH_T_F32;
+    t1.ne[0] = t2.ne[0] = n / sizeof(float);
+    t1.ne[1] = t2.ne[1] = 1;
+    t1.offset = off1;
+    t2.offset = off2;
+    t1.nbytes = t2.nbytes = n;
+    snprintf(t1.name, sizeof t1.name, "blk.0.ffn_gate.weight");
+    snprintf(t2.name, sizeof t2.name, "blk.1.ffn_gate.weight");
+
+    int failures = 0;
+    ws.hot_budget = (size_t)1 << 20;
+
+    /* two uses below the 2 ms wait threshold do not promote yet */
+    ws_adapt_note(&ws, &t1, 0.0005);
+    ws_adapt_note(&ws, &t1, 0.0005);
+    const int below_wait = ws.adapt_promoted == 0 && ws.adapt_segments == 0 &&
+                           ws_resident_ptr(&ws, off1, n) == NULL;
+    /* the next use crosses the threshold and copies the tensor */
+    ws_adapt_note(&ws, &t1, 0.01);
+    const void *p1 = ws_resident_ptr(&ws, off1, n);
+    const int promoted = below_wait && p1 != NULL &&
+                         memcmp(p1, truth + off1, n) == 0 &&
+                         ws.adapt_promoted == 1 && ws.adapt_segments == 1 &&
+                         ws.n_seg == 1 && ws.seg[0].adaptive && ws.seg[0].hot &&
+                         ws.hot_bytes > 0 && ws.hot_bytes <= ws.hot_budget;
+    printf("  promotion: weak wait stays streamed %s, two uses with wait copied "
+           "the tensor %s, held %zu of %zu KiB -> %s\n",
+           below_wait ? "yes" : "NO", promoted ? "yes" : "NO",
+           ws.hot_bytes >> 10, ws.hot_budget >> 10, promoted ? "pass" : "FAIL");
+    if (!promoted) failures++;
+
+    /* fill the adaptive budget exactly, then a second tensor must not fit */
+    const size_t held1 = ws.hot_bytes;
+    ws.hot_budget = held1;
+    ws_adapt_note(&ws, &t2, 0.01);
+    ws_adapt_note(&ws, &t2, 0.01);
+    const int full_cap = ws.adapt_promoted == 1 && ws.adapt_segments == 1 &&
+                         ws.hot_bytes == held1 &&
+                         ws_resident_ptr(&ws, off2, n) == NULL;
+    printf("  budget cap: second tensor rejected with no room left "
+           "(%zu of %zu KiB held) -> %s\n",
+           ws.hot_bytes >> 10, ws.hot_budget >> 10, full_cap ? "pass" : "FAIL");
+    if (!full_cap) failures++;
+
+    /* eight unused passes keep it; the next flush runs the sweep */
+    for (int i = 0; i < 8; i++) ws_warm_flush(&ws);
+    const int kept = ws.adapt_segments == 1 && ws.adapt_demoted == 0 &&
+                     ws_resident_ptr(&ws, off1, n) != NULL;
+    ws_warm_flush(&ws);
+    mh_stream_stats st;
+    ws_stream_stats(&ws, &st);
+    int reset = 0;
+    for (int i = 0; i < ws.adapt_n; i++)
+        if (ws.adapt[i].off == off1 && ws.adapt[i].n == n)
+            reset = !ws.adapt[i].promoted && ws.adapt[i].hits == 0 &&
+                    ws.adapt[i].wait_s == 0.0;
+    const int demoted = kept && ws.adapt_demoted == 1 && ws.adapt_segments == 0 &&
+                        ws.hot_bytes == 0 && ws.n_seg == 0 &&
+                        ws_resident_ptr(&ws, off1, n) == NULL && reset &&
+                        st.adapt_promoted == 1 && st.adapt_demoted == 1 &&
+                        st.adaptive_segments == 0 && st.held_hot == 0;
+    printf("  demotion: kept after eight unused passes %s, removed on the sweep "
+           "%s, counters and feedback reset %s -> %s\n",
+           kept ? "yes" : "NO", demoted ? "yes" : "NO", reset ? "yes" : "NO",
+           demoted ? "pass" : "FAIL");
+    if (!demoted) failures++;
+
+    /* a tensor larger than the whole adaptive budget is rejected */
+    ws.hot_budget = 4096;
+    ws_adapt_note(&ws, &t2, 0.01);
+    ws_adapt_note(&ws, &t2, 0.01);
+    const int too_big = ws.adapt_promoted == 1 && ws.hot_bytes == 0 &&
+                        ws_resident_ptr(&ws, off2, n) == NULL;
+    printf("  budget cap: tensor larger than budget rejected %s -> %s\n",
+           too_big ? "yes" : "NO", too_big ? "pass" : "FAIL");
+    if (!too_big) failures++;
+
+    /* the per-pass copy limit blocks one large promotion until the next pass */
+    ws.hot_budget = (size_t)1 << 20;
+    ws.adapt_pass_bytes = ((size_t)128 << 20) - n + 1;
+    ws_adapt_note(&ws, &t2, 0.01);
+    const int pass_cap = ws.adapt_promoted == 1 && ws.hot_bytes == 0 &&
+                         ws_resident_ptr(&ws, off2, n) == NULL;
+    ws.adapt_pass_bytes = 0;
+    ws_adapt_note(&ws, &t2, 0.0);
+    const void *p2 = ws_resident_ptr(&ws, off2, n);
+    const int resumed = p2 != NULL && memcmp(p2, truth + off2, n) == 0 &&
+                        ws.adapt_promoted == 2 && ws.adapt_segments == 1 &&
+                        ws.hot_bytes <= ws.hot_budget;
+    printf("  copy cap: 128 MiB pass limit blocks copy %s, next pass promotes %s "
+           "-> %s\n", pass_cap ? "yes" : "NO", resumed ? "yes" : "NO",
+           (pass_cap && resumed) ? "pass" : "FAIL");
+    if (!(pass_cap && resumed)) failures++;
+
+    ws_close(&ws);
+    mh_free(truth);
+    unlink(path);
+    return failures;
+}
+
 /* --- --refcheck: a real model, a few layers at a time, against double ------ */
 
 /* gemma: the per layer token embedding rows of every prompt position, as
@@ -804,6 +950,7 @@ int run_selftest(void)
 
     failures += selftest_store();
     failures += selftest_slot_pin();
+    failures += selftest_adapt();
     failures += selftest_sampler();
     failures += selftest_grammar();
     failures += selftest_reason();
