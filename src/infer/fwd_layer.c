@@ -376,6 +376,8 @@ static int attn_llama(mh_ctx *c, int l, int pos, fwd_slice *s)
         if (c->mrope[0] && c->pos3)
             mh_rope_multi(q[i], kb[i], nh, nkv, hd, c->pos3 + 3 * i, c->mrope,
                           c->mrope_interleaved, (double)c->rope_scale, (double)c->rope_theta);
+        else if (c->rope_adj)
+            mh_rope_pairs(q[i], kb[i], nh, nkv, hd, (double)p / (double)c->rope_scale, c->rope_theta);
         else
             be->rope(q[i], kb[i], nh, nkv, hd, (double)p / (double)c->rope_scale, c->rope_theta);
         if (c->k16) {

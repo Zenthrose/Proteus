@@ -17,6 +17,7 @@ typedef struct {
 
 typedef struct {
     char arch[32];
+    char name[96];
     char path[512];
     uint32_t n_layer, n_embd, n_ff, n_head, n_head_kv, n_ctx;
     uint32_t key_length, value_length;   /* per head, 0 when the file omits them */
@@ -59,6 +60,7 @@ typedef struct {
     char   **merges;
     int      bos, eos, add_bos;
     char     tok_model[32];
+    char     tok_pre[32];               /* tokenizer.ggml.pre, empty when the file omits it */
     int      n_tensors;
     mh_tensor *tensors;
     uint64_t data_start;

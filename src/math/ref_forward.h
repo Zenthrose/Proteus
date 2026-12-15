@@ -7,6 +7,7 @@
 typedef struct {
     int n_vocab, n_embd, n_layer, n_head, n_head_kv, hd, n_ff;
     double eps, theta, rope_scale;   /* rope_scale 0 or 1: position as given */
+    int rope_adj;                    /* 1: adjacent pairs, the llama file layout */
     float *tok_embd;
     float *norm_out, *output;
     float **attn_norm, **norm_ffn, **wq, **wk, **wv, **wo, **w1, **w3, **w2;

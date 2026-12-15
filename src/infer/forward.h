@@ -35,6 +35,7 @@ typedef struct {
     int max_dim;        /* widest vector, for the single token buffers */
     int bat_dim;        /* widest per token vector, for the batched buffers */
     float rope_theta, eps, rope_scale;
+    int rope_adj;       /* 1: adjacent pairs (2j, 2j+1), the llama file layout */
     /* multimodal rope: sections of the head, one position stream each. All zero
      * means the plain rope of the backend. pos3 is the current slice of
      * positions, three per token, or NULL for one position per token. */

@@ -333,7 +333,7 @@ void session_close(mh_session *s)
 /* --- chat templates -------------------------------------------------------- */
 
 typedef enum { TPL_CHATML, TPL_GEMMA, TPL_GEMMA4, TPL_MISTRAL, TPL_DEEPSEEK, TPL_KIMI,
-               TPL_LFM3 } tpl;
+               TPL_LFM3, TPL_QWEN25 } tpl;
 
 /* Does the vocabulary carry this exact piece? tok_lookup() only knows the
  * control tokens, and [INST] is an ordinary one on the Mistral family. The scan
@@ -355,7 +355,7 @@ static int tok_has_piece(const mh_tokenizer *t)
 }
 
 static const char *const tpl_names[] = {
-    "chatml", "gemma", "gemma-4", "mistral", "deepseek", "kimi", "lfm3"
+    "chatml", "gemma", "gemma-4", "mistral", "deepseek", "kimi", "lfm3", "qwen2.5"
 };
 
 static tpl tpl_pick(const char *a, const mh_tokenizer *tok)
@@ -366,7 +366,12 @@ static tpl tpl_pick(const char *a, const mh_tokenizer *tok)
         return tok_lookup(tok, "<|turn>") >= 0 ? TPL_GEMMA4 : TPL_GEMMA;
     /* kimi keeps its own turn tokens, which deepseek2 alone does not have */
     if (tok_lookup(tok, "<|im_user|>") >= 0) return TPL_KIMI;
-    if (strstr(a, "qwen")) return TPL_CHATML;
+    if (strstr(a, "qwen")) {
+        /* Qwen2.5's template opens a turn with a default system line when the
+         * conversation has none; Qwen3VL's template does not, so only qwen2
+         * takes the qwen2.5 form */
+        return strcmp(a, "qwen2") == 0 ? TPL_QWEN25 : TPL_CHATML;
+    }
     /* lfm3 speaks chatml, and opens every assistant turn with an empty think
      * block, the way its own template does */
     if (strstr(a, "lfm3")) return TPL_LFM3;
@@ -494,6 +499,17 @@ static void render_tpl(tpl which, const char *system, const mh_msg *msgs, int n,
         /* no newline after the block: llama.cpp drops a trailing one, and the
          * prompt has to have the same ids on both engines to compare them */
         APP("<|im_start|>assistant\n<" "think></" "think>");
+        break;
+    case TPL_QWEN25:
+        /* the file's own template: no system message in the log means the
+         * default Qwen2.5 system turn comes first */
+        if (system && *system) APP("<|im_start|>system\n%s<|im_end|>\n", system);
+        else APP("<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n");
+        for (int i = 0; i < n; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            APP("<|im_start|>%s\n%s<|im_end|>\n", role, msgs[i].content ? msgs[i].content : "");
+        }
+        APP("<|im_start|>assistant\n");
         break;
     case TPL_CHATML:
     default:

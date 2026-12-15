@@ -993,6 +993,7 @@ static int ref_model_from(const mh_model *m, mh_ws *ws, const mh_backend *be, mh
     rm->eps = (double)m->g.eps;
     rm->theta = (double)m->g.rope_theta;
     rm->rope_scale = (double)m->g.rope_scale;
+    rm->rope_adj = strcmp(m->g.arch, "llama") == 0;
 
     if (only_layer < 0) {
         rm->tok_embd = load_full(ws, be, m, m->idx_tok_embd);

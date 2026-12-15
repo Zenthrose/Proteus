@@ -47,6 +47,9 @@ static int chat_render_check(void)
         { "kimi",     "<|im_system|>system<|im_middle|>You are a helpful assistant"
                       "<|im_end|><|im_user|>user<|im_middle|>ping<|im_end|>"
                       "<|im_assistant|>assistant<|im_middle|>" },
+        { "qwen2.5",  "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. "
+                      "You are a helpful assistant.<|im_end|>\n"
+                      "<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n" },
     };
     mh_msg m[1] = { { "user", "ping" } };
     char out[1024];
@@ -69,6 +72,16 @@ static int chat_render_check(void)
         if (session_render_family("mistral", NULL, mm, 3, out, sizeof out) != 0 ||
             strcmp(out, "[INST] ping [/INST] pong</s>\n[INST] ping2 [/INST]") != 0) {
             printf("  chat render: FAIL mistral, two turns wrote \"%s\"\n", out);
+            bad++;
+        }
+    }
+
+    /* a given system message replaces the qwen2.5 default line */
+    {
+        if (session_render_family("qwen2.5", "SYS", m, 1, out, sizeof out) != 0 ||
+            strcmp(out, "<|im_start|>system\nSYS<|im_end|>\n"
+                        "<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n") != 0) {
+            printf("  chat render: FAIL qwen2.5 with a system message wrote \"%s\"\n", out);
             bad++;
         }
     }

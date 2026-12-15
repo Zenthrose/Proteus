@@ -37,6 +37,10 @@ int fwd_init(mh_ctx *c, const mh_model *m, mh_ws *ws, const mh_backend *be, int 
     c->q_size = m->q_dim > 0 ? m->q_dim : c->n_head * c->hd;
     c->rope_theta = m->g.rope_theta;
     c->rope_scale = m->g.rope_scale > 0.0f ? m->g.rope_scale : 1.0f;
+    /* A llama file stores q and k in llama.cpp's adjacent-pair layout (rope
+     * type NORMAL). qwen, gemma and lfm keep the half-split pairs of NEOX, and
+     * deepseek2 turns adjacent pairs on its own latent path. */
+    c->rope_adj = strcmp(m->g.arch, "llama") == 0;
     /* a multimodal rope states one section per stream; the sections must fill
      * the head exactly, or the plain rope stays */
     {

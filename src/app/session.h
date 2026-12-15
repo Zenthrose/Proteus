@@ -71,8 +71,8 @@ const char *session_tpl_name(const char *arch, const mh_tokenizer *tok);
 void session_render(mh_session *s, const char *system, const mh_msg *m, int n,
                     char *out, size_t cap);
 /* Render one family by name ("chatml", "gemma", "gemma-4", "mistral",
- * "deepseek", "kimi") with no model open. 0, or -1 for an unknown name.
- * --toolcheck uses it to pin what each family writes. */
+ * "deepseek", "kimi", "lfm3", "qwen2.5") with no model open. 0, or -1 for an
+ * unknown name. --toolcheck uses it to pin what each family writes. */
 int session_render_family(const char *family, const char *system, const mh_msg *m, int n,
                           char *out, size_t cap);
 /* Template without an assistant marker: for a task prompt that the caller

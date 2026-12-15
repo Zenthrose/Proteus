@@ -2039,7 +2039,7 @@ with `--rope-scale 1` both engines read 12095 -0.17 and 510 -3.92, and with a
 scale of 4 both read 12095 -0.16 and 30743 -4.11, to 0.01 nats. So the rope path
 is shared and correct, and this file is the one that leaves a gap.
 
-**The gap is llama.app's, and it enters in attention (14 December).** A
+**The gap enters in attention (14 December).** A
 standalone numpy script, kept out of the build and deleted after use, reads this
 GGUF itself: it dequantizes Q4_K, Q5_0, Q6_K, Q8_0, F16 and F32 from the block
 layout and runs the 24 layers with float64 matmuls. It is a third reader of the
@@ -2053,9 +2053,9 @@ file, and it agrees with proteus to 0.01 nats at both ends of the prompt:
 | proteus, same | 185 -0.24, 207 -2.70, 315 -4.79, 16 -4.98, 243 -5.45 |
 | llama.app, same | `I` 40 -0.87, 546 -1.82, 769 -2.90 |
 
-So the disputed distribution is the one the file's own numbers give: an empty
-line at 0.79, and `I` at -6.17, which is 5.9 nats below the top. Proteus is not
-the outlier here; llama.app is.
+So the disputed distribution is the one proteus and the numpy script give: an empty
+line at 0.79, and `I` at -6.17, which is 5.9 nats below the top. Both used the
+same half-split rope pairing; llama.app did not (see the fix below).
 
 **Attention, not the feed-forward.** Copies of the file with one weight type
 zeroed remove one half of each layer, and each copy went through all three
@@ -2080,6 +2080,17 @@ format (the Q5_0 twelve, then the Q8_0 twelve) leaves proteus and the reference
 on the same numbers and llama.app off in both, so no one row format carries it.
 Patching `block_count` to run one layer at a time does not work on llama.app: it
 refuses the file (`done_getting_tensors: wrong number of tensors`).
+
+**The cause: the llama rope pairing (15 December).** A llama file stores q and k
+in llama.cpp's adjacent-pair layout (`GGML_ROPE_TYPE_NORMAL`, pairs `(2j, 2j+1)`),
+because the converter permutes those rows. qwen, gemma and lfm keep the
+half-split pairs of NEOX. Proteus turned half-split pairs for every plain model,
+and the double reference did the same, so the two agreed with each other and
+drifted from llama.app only on the two llama files. With `rope_adj` set for arch
+`llama`, the 1.3B now reads `Here` -0.47 against llama.app's -0.45 at the 20-token
+prompt and writes the same reply; the 14B is unchanged. Devstral, the other llama
+file, went from a rambling line to `Red, blue, and yellow are the three primary
+colors.`; both golden baselines are updated.
 
 ## 10. Correctness (`--selftest`, same binary)
 

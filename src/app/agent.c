@@ -5,7 +5,9 @@
  *
  *   TOOL_CALL {"tool":"read_file","args":{"path":"src/app/main.c"}}
  *
- * and the harness answers with a user message that starts with TOOL_RESULT.
+ * The same JSON object as a bare line of its own (a line with a "tool" key and
+ * no prefix) is accepted too, so a model that writes JSON alone can drive the
+ * loop. The harness answers with a user message that starts with TOOL_RESULT.
  * Nothing in the file format has to support function calling, so any model this
  * engine can run can drive the loop, and a reply with no tool line is the
  * answer.
@@ -307,9 +309,34 @@ static char *tool_run_command(const char *root, const char *cmd)
 
 /* --- tool call parsing ----------------------------------------------------- */
 
+/* a line of its own that is one JSON object with a non-empty "tool" key: a
+ * model that writes {"tool":"list_dir","args":{"path":"."}} without the
+ * TOOL_CALL word still drives the loop, and a data line such as {"status":"ok"}
+ * is not a call */
+static int bare_call(const char *q, const char *nl)
+{
+    if (*q != '{') return 0;
+    const size_t len = nl ? (size_t)(nl - q) : strlen(q);
+    char *line = malloc(len + 1);
+    if (!line) return 0;
+    memcpy(line, q, len);
+    line[len] = 0;
+    jpairs top;
+    memset(&top, 0, sizeof top);
+    int ok = 0;
+    if (jp_parse_object(line, &top) == 0) {
+        const char *tool = jp_get(&top, "tool");
+        ok = tool != NULL && *tool != 0;
+        jp_free(&top);
+    }
+    free(line);
+    return ok;
+}
+
 /* A call inside a ``` block is an example the model is quoting, not a call: the
  * system prompt shows the syntax, so a reply that repeats it must not run it.
- * An inline call written as ```TOOL_CALL {...}``` is not a fence and counts. */
+ * An inline call written as ```TOOL_CALL {...}``` is not a fence and counts.
+ * A bare JSON line with a "tool" key counts as well. */
 static const char *find_call(const char *text)
 {
     const char *best = NULL, *p = text;
@@ -329,7 +356,9 @@ static const char *find_call(const char *text)
         } else if (!fence) {
             const char *r = q;
             while (*r == '`') r++;
-            if (strncmp(r, "TOOL_CALL", 9) == 0 && (r[9] == ' ' || r[9] == '{')) {
+            if (*r == '{') {
+                if (bare_call(r, nl)) best = r;
+            } else if (strncmp(r, "TOOL_CALL", 9) == 0 && (r[9] == ' ' || r[9] == '{')) {
                 const char *brace = strchr(r, '{');
                 if (brace && (!nl || brace < nl)) best = r;
             }
@@ -351,6 +380,17 @@ int agent_call_selftest(char *err, size_t errcap)
         { "```TOOL_CALL {\"tool\":\"list_dir\",\"args\":{\"path\":\".\"}}```\n", 1 },
         { "```c\nint x = 1;\n```\nTOOL_CALL {\"tool\":\"read_file\",\"args\":{\"path\":\"a\"}}\n", 1 },
         { "tool_call {\"tool\":\"list_dir\"}\n", 0 },
+        { "{\"tool\":\"list_dir\",\"args\":{\"path\":\".\"}}\n", 1 },
+        { "I will look.\n{\"tool\":\"read_file\",\"args\":{\"path\":\"a\"}}\n", 1 },
+        { "  {\"tool\":\"list_dir\",\"args\":{\"path\":\".\"}}  \n", 1 },
+        { "{\"tool\":\"run_command\",\"args\":{\"command\":\"ls\"}}", 1 },
+        { "{\"result\":\"hi\"}\n", 0 },
+        { "{\"status\":\"success\",\"result\":1}\n", 0 },
+        { "{\"tool\":\"\",\"args\":{}}\n", 0 },
+        { "{\"tool\":\"list_dir\",\"args\":{\"path\":\".\"}} follows\n", 1 },
+        { "The call is {\"tool\":\"list_dir\"}\n", 0 },
+        { "```json\n{\"tool\":\"list_dir\",\"args\":{\"path\":\".\"}}\n```\n", 0 },
+        { "```\n{\"tool\":\"list_dir\"}\n```\n", 0 },
     };
     for (size_t i = 0; i < sizeof cs / sizeof cs[0]; i++) {
         const int got = find_call(cs[i].text) ? 1 : 0;

@@ -450,7 +450,8 @@ static void ref_layer(const mh_ref_model *m, mh_ref_state *s, int l, int pos, re
 
             for (int hh = 0; hh < nh + nkv; hh++) {
                 double *v = (hh < nh) ? q + (size_t)hh * hd : kb + (size_t)(hh - nh) * hd;
-                rope_d(v, hd, rope_pos(m, pos), m->theta);
+                if (m->rope_adj) rope_pairs_d(v, hd, rope_pos(m, pos), m->theta);
+                else rope_d(v, hd, rope_pos(m, pos), m->theta);
             }
 
             double *kc = s->k + ((size_t)l * s->n_ctx + pos) * kvw;

@@ -444,7 +444,15 @@ under 0.51 nats), the run says "near tie" and exits 0, otherwise the difference
 is real and exits 1. It starts
 `llama serve` itself, on a free port, and stops it afterwards. `LLAMA_APP`,
 `LLAMA_SERVER_CMD` or a llama.cpp tree in `LLAMA_DIR` point it elsewhere; without
-any of them it skips cleanly. `NEAR` sets the ratio.
+any of them it skips cleanly. `NEAR` sets the ratio. Only one copy of the
+script runs at a time: a second copy takes a lock on the script file with
+`flock` and waits for the first to end, so only one model is in memory at a
+time. Before a model starts, the script checks that the file plus 1 GiB for the
+cache and buffers fits in the memory free now. llama.cpp does not stream; it
+copies the whole model into memory, so a file it cannot hold (the 13.3 GiB
+devstral-24B here) is skipped and never loaded. Each model in the `all` sweep
+has its own token limit, and both engines get the same limit, so a shorter
+reply does not count as a difference.
 
 `./proteus -m <model.gguf> --refcheck 2` runs the first two layers in double
 precision, one prompt position at a time, and compares the logits of the fast

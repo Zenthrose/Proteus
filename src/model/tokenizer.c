@@ -25,6 +25,7 @@ struct mh_tokenizer {
     mh_arena  *ar;
     int        spm;
     int        gpt2;
+    int        pre_dsc;       /* deepseek-coder pre-tokenizer: split into words first */
     char       b2s[256][8];   /* byte -> the code point text the vocab uses */
     int        cp2b[512];     /* code point -> byte, -1 when unused */
     /* control tokens such as <start_of_turn>: they are matched as one piece
@@ -142,6 +143,14 @@ mh_tokenizer *tok_init(const mh_gguf *g)
         }
         if (n_spm > n_gpt2) t->spm = 1;
         else if (n_gpt2 > 0) t->gpt2 = 1;   /* otherwise plain raw bytes */
+    }
+
+    /* The model file names its tokenizer, and the name picks the split rules.
+     * This file omits tokenizer.ggml.pre, so the model name stands in for it. */
+    t->pre_dsc = 0;
+    if (t->gpt2) {
+        if (strcmp(g->tok_pre, "deepseek-coder") == 0) t->pre_dsc = 1;
+        else if (g->tok_pre[0] == 0 && strstr(g->name, "deepseek-coder")) t->pre_dsc = 1;
     }
 
     /* byte level BPE: every byte is one symbol, written as a printable code
@@ -356,12 +365,9 @@ static void pair_update(bpe_t *b, int i)
 }
 
 /* one run of plain text, with no control token inside it */
-static int encode_plain(const mh_tokenizer *t, const char *text, size_t len,
-                        int *ids, int max_ids)
+static int encode_bpe(const mh_tokenizer *t, const char *text, size_t len,
+                      int *ids, int max_ids)
 {
-    if (len == 0 || max_ids <= 0) return 0;
-    if (len > 32768) len = 32768;
-
     size_t pool_cap = len * 4 + 4096;
     char *pool = mh_alloc(pool_cap);
     size_t pool_used = 0;
@@ -476,6 +482,206 @@ static int encode_plain(const mh_tokenizer *t, const char *text, size_t len,
     free(sym);
     free(sid); free(nxt); free(prv); free(prank); free(pcid);
     return count;
+}
+
+/* ---- deepseek-coder pre-tokenizer ----------------------------------------
+ * The model's tokenizer.json splits the text before the byte level BPE:
+ *   [\r\n], \s?\p{L}+, \s?\p{P}+, [CJK]+, \p{N} (each digit alone)
+ * Each piece then runs its own merges. Without this, a run of spaces joined the
+ * wrong side: "  read_file" became "  "+"read" instead of " "+" read". */
+
+typedef struct {
+    size_t s, e;
+} dsc_piece;
+
+static int dsc_ws(uint32_t c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
+           c == 0x85 || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) ||
+           c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+
+static int dsc_cjk(uint32_t c)
+{
+    return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x0800 && c <= 0x4E00) ||
+           (c >= 0xAC00 && c <= 0xD7FF);
+}
+
+/* ASCII punctuation exactly as the tokenizer's \p{P}, plus the main non-ASCII
+ * blocks. Symbols such as = + $ are \p{S} and stay outside the split. */
+static int dsc_punct(uint32_t c)
+{
+    if (c < 0x80)
+        return (c >= 0x21 && c <= 0x23) || (c >= 0x25 && c <= 0x2A) ||
+               (c >= 0x2C && c <= 0x2F) || (c >= 0x3A && c <= 0x3B) ||
+               (c >= 0x3F && c <= 0x40) || (c >= 0x5B && c <= 0x5D) ||
+               c == 0x5F || c == 0x7B || c == 0x7D;
+    if (c == 0xA1 || c == 0xAB || c == 0xB7 || c == 0xBB || c == 0xBF) return 1;
+    if (c >= 0x2010 && c <= 0x2027) return 1;
+    if (c >= 0x2030 && c <= 0x205E) return 1;
+    if (c >= 0x3001 && c <= 0x3003) return 1;
+    if (c >= 0x3008 && c <= 0x3011) return 1;
+    if (c >= 0x3014 && c <= 0x301F) return 1;
+    if (c >= 0xFF01 && c <= 0xFF0F) return 1;
+    if (c >= 0xFF1A && c <= 0xFF20) return 1;
+    if (c >= 0xFF3B && c <= 0xFF40) return 1;
+    if (c >= 0xFF5B && c <= 0xFF65) return 1;
+    return 0;
+}
+
+static int dsc_letter(uint32_t c)
+{
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return 1;
+    if (c < 0x80) return 0;
+    if (dsc_cjk(c)) return 1;
+    if (dsc_ws(c) || dsc_punct(c) || (c >= '0' && c <= '9')) return 0;
+    return 1;   /* Latin-1 letters, Greek, Cyrillic, ... */
+}
+
+static int dsc_class(int kind, uint32_t c)
+{
+    return kind == 1 ? dsc_letter(c) : kind == 2 ? dsc_punct(c) : dsc_cjk(c);
+}
+
+/* one code point at text[*pos..e), *pos moved past it */
+static uint32_t dsc_next(const char *text, size_t e, size_t *pos)
+{
+    const unsigned char *p = (const unsigned char *)text + *pos;
+    size_t avail = e - *pos;
+    uint32_t cp = p[0];
+    size_t cl = 1;
+    if (cp >= 0xF0 && avail >= 4) {
+        cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+             ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+        cl = 4;
+    } else if (cp >= 0xE0 && avail >= 3) {
+        cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+        cl = 3;
+    } else if (cp >= 0xC0 && avail >= 2) {
+        cp = ((uint32_t)(p[0] & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        cl = 2;
+    }
+    *pos += cl;
+    return cp;
+}
+
+static void dsc_emit(dsc_piece *out, int *n, size_t cap, size_t s, size_t e)
+{
+    if (s < e && (size_t)*n < cap) {
+        out[*n].s = s;
+        out[*n].e = e;
+        (*n)++;
+    }
+}
+
+/* [\r\n]: each line break is a piece of its own */
+static void dsc_newline(const char *text, size_t s, size_t e, dsc_piece *out, int *n, size_t cap)
+{
+    size_t run = s;
+    for (size_t i = s; i < e; i++) {
+        if (text[i] != '\r' && text[i] != '\n') continue;
+        dsc_emit(out, n, cap, run, i);
+        dsc_emit(out, n, cap, i, i + 1);
+        run = i + 1;
+    }
+    dsc_emit(out, n, cap, run, e);
+}
+
+/* \s?\p{L}+ (kind 1), \s?\p{P}+ (kind 2), CJK run (kind 3) */
+static void dsc_words(const char *text, size_t s, size_t e, int kind,
+                      dsc_piece *out, int *n, size_t cap)
+{
+    size_t i = s, run = s;
+    while (i < e) {
+        size_t p = i;
+        uint32_t c = dsc_next(text, e, &p);
+        size_t m1 = 0;
+        if (dsc_class(kind, c)) {
+            m1 = p;
+            while (m1 < e) {
+                size_t q = m1;
+                if (!dsc_class(kind, dsc_next(text, e, &q))) break;
+                m1 = q;
+            }
+        } else if (kind != 3 && dsc_ws(c)) {
+            size_t q = p;
+            if (p < e && dsc_class(kind, dsc_next(text, e, &q))) {
+                m1 = q;
+                while (m1 < e) {
+                    size_t r = m1;
+                    if (!dsc_class(kind, dsc_next(text, e, &r))) break;
+                    m1 = r;
+                }
+            }
+        }
+        if (m1 > 0) {
+            dsc_emit(out, n, cap, run, i);
+            dsc_emit(out, n, cap, i, m1);
+            i = m1;
+            run = i;
+        } else {
+            i = p;
+        }
+    }
+    dsc_emit(out, n, cap, run, e);
+}
+
+/* \p{N}: every digit is a piece of its own */
+static void dsc_digits(const char *text, size_t s, size_t e, dsc_piece *out, int *n, size_t cap)
+{
+    size_t run = s, i = s;
+    while (i < e) {
+        size_t p = i;
+        uint32_t c = dsc_next(text, e, &p);
+        if (c >= '0' && c <= '9') {
+            dsc_emit(out, n, cap, run, i);
+            dsc_emit(out, n, cap, i, p);
+            run = p;
+        }
+        i = p;
+    }
+    dsc_emit(out, n, cap, run, e);
+}
+
+/* split text into pre-tokenizer pieces, then run the merges on each piece */
+static int encode_plain_pre(const mh_tokenizer *t, const char *text, size_t len,
+                            int *ids, int max_ids)
+{
+    dsc_piece *a = mh_alloc(sizeof(dsc_piece) * (len + 1));
+    dsc_piece *b = mh_alloc(sizeof(dsc_piece) * (len + 1));
+    if (!a || !b) {
+        free(a); free(b);
+        return encode_bpe(t, text, len, ids, max_ids);
+    }
+    int n = 1;
+    a[0].s = 0;
+    a[0].e = len;
+    for (int step = 0; step < 5; step++) {
+        int m = 0;
+        for (int k = 0; k < n; k++) {
+            if (step == 0) dsc_newline(text, a[k].s, a[k].e, b, &m, len + 1);
+            else if (step == 4) dsc_digits(text, a[k].s, a[k].e, b, &m, len + 1);
+            else dsc_words(text, a[k].s, a[k].e, step == 1 ? 1 : step == 2 ? 2 : 3, b, &m, len + 1);
+        }
+        dsc_piece *tmp = a; a = b; b = tmp;
+        n = m;
+    }
+    int count = 0;
+    for (int k = 0; k < n && count < max_ids; k++)
+        count += encode_bpe(t, text + a[k].s, a[k].e - a[k].s, ids + count, max_ids - count);
+    free(a);
+    free(b);
+    return count;
+}
+
+/* one run of plain text, with no control token inside it */
+static int encode_plain(const mh_tokenizer *t, const char *text, size_t len,
+                        int *ids, int max_ids)
+{
+    if (len == 0 || max_ids <= 0) return 0;
+    if (len > 32768) len = 32768;
+    if (t->pre_dsc) return encode_plain_pre(t, text, len, ids, max_ids);
+    return encode_bpe(t, text, len, ids, max_ids);
 }
 
 int tok_encode_marked(const mh_tokenizer *t, const char *text, int *ids, int max_ids,

@@ -365,12 +365,18 @@ static int gguf_read(mh_gguf *g, const char *path, char *err, size_t errcap)
         if (strcmp(key, "general.architecture") == 0 && type == GV_STRING) {
             char *s = NULL;
             if (rd_string(&r, &s, 0) == 0) { snprintf(g->arch, sizeof g->arch, "%s", s); free(s); handled = 1; }
+        } else if (strcmp(key, "general.name") == 0 && type == GV_STRING) {
+            char *s = NULL;
+            if (rd_string(&r, &s, 0) == 0) { snprintf(g->name, sizeof g->name, "%s", s); free(s); handled = 1; }
         } else if (strcmp(key, "general.alignment") == 0) {
             uint32_t v = 0;
             if (read_scalar_u32(&r, type, &v) == 0) { g->alignment = v ? v : 32; handled = 1; }
         } else if (strcmp(key, "tokenizer.ggml.model") == 0 && type == GV_STRING) {
             char *s = NULL;
             if (rd_string(&r, &s, 0) == 0) { snprintf(g->tok_model, sizeof g->tok_model, "%s", s); free(s); handled = 1; }
+        } else if (strcmp(key, "tokenizer.ggml.pre") == 0 && type == GV_STRING) {
+            char *s = NULL;
+            if (rd_string(&r, &s, 0) == 0) { snprintf(g->tok_pre, sizeof g->tok_pre, "%s", s); free(s); handled = 1; }
         } else if (strcmp(key, "tokenizer.ggml.tokens") == 0 && type == GV_ARRAY) {
             handled = read_string_array(&r, &g->tokens, &g->n_tokens) == 0;
         } else if (strcmp(key, "tokenizer.ggml.merges") == 0 && type == GV_ARRAY) {

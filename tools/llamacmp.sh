@@ -32,6 +32,10 @@
 #   nats). 0.2 was too loose: a 0.81 against 0.17 step is 1.5 nats, which
 #   rounding does not make, so it is a real difference.
 #
+# One copy runs at a time: a second copy waits for the first to end, so only
+# one model is ever in memory and the machine cannot run out of memory from two
+# sweeps at once.
+#
 # Exit 0 when the texts match, when they differ only at a near tie, when there
 # is no llama.cpp build to compare with, or when llama.cpp cannot load the file.
 # Exit 1 on a real difference or a failed run, 2 on a usage error.
@@ -65,6 +69,20 @@ Models/LFM3-Omni-2B-F16.gguf:lfm3-f16:32
 if [ $# -gt 1 ]; then
     echo "usage: $0 [model.gguf | all]" >&2
     exit 2
+fi
+
+# one copy at a time: a second copy waits here until the first ends, so two
+# models are never loaded together. The lock sits on this script's own file, so
+# it leaves no file behind, and the kernel drops it when the last holder exits.
+self=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
+if ! command -v flock >/dev/null 2>&1; then
+    echo "  FAIL    flock (util-linux) is needed to run one model at a time" >&2
+    exit 2
+fi
+exec 9<"$self"
+if ! flock -n 9; then
+    echo "  wait    another llamacmp.sh is running; waiting for it to end" >&2
+    flock -x 9
 fi
 
 # the server. A plain llama-cli cannot give the probabilities of the step that
@@ -112,12 +130,6 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 kw=${CHAT_KWARGS:-'{"enable_thinking": false}'}
-# jq builds both bodies: a prompt can hold quotes, newlines and colons
-body=$(jq -cn --arg p "$PROMPT" --argjson n "$GEN" --argjson kw "$kw" '
-    {messages: [{role: "user", content: $p}], max_tokens: $n,
-     temperature: 0, top_k: 1, top_p: 1, repeat_penalty: 1, seed: 1,
-     stream: false, logprobs: true, top_logprobs: 5,
-     chat_template_kwargs: $kw}')
 
 # One model. Prints one result line and returns 0 for pass, near tie or skip,
 # 1 for a real difference, 2 for a failed run.
@@ -127,6 +139,24 @@ cmp_model() {
     label=${3:-$model}
     m=${4:-$MODE}
     [ -f "$model" ] || { echo "  skip    $label (no $model)"; return 0; }
+
+    # memory-size check: llama.cpp does not stream the file. It copies the whole
+    # model into memory (mmap and the GPU path allocate all of it), so a file
+    # larger than the memory free now pushes the machine into the OOM killer.
+    # Proteus streams, but the comparison needs llama.cpp too, so the model is a
+    # skip. 1 GiB stays free for the KV cache and the compute buffers.
+    if [ -r /proc/meminfo ]; then
+        avail_kb=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)
+        # stat, not wc: the size must not read the file into the page cache
+        size=$(stat -c %s "$model" 2>/dev/null || wc -c <"$model")
+        size_kb=$(( (size + 1023) / 1024 ))
+        if [ -n "$avail_kb" ] && [ $((size_kb + 1048576)) -gt "$avail_kb" ]; then
+            need=$(awk -v k="$size_kb" 'BEGIN{ printf "%.1f", k / 1048576 }')
+            avail=$(awk -v k="$avail_kb" 'BEGIN{ printf "%.1f", k / 1048576 }')
+            echo "  skip    $label: needs $need GiB, only $avail GiB is free"
+            return 0
+        fi
+    fi
 
     # deepseek-coder-1.3b: the file's chat template is chatml, but its
     # vocabulary holds no <|im_start|> (7 plain pieces), so no engine can turn
@@ -146,6 +176,14 @@ cmp_model() {
         {prompt: $p, n_predict: $n, temperature: 0, top_k: 1, top_p: 1,
          repeat_penalty: 1, seed: 1, stream: false, cache_prompt: false,
          n_probs: 5}')
+    # jq builds both bodies: a prompt can hold quotes, newlines and colons. The
+    # chat body takes this model's token limit, not the script default, so both
+    # engines stop at the same token and a shorter reply is not a diff.
+    chatbody=$(jq -cn --arg p "$PROMPT" --argjson n "$gen" --argjson kw "$kw" '
+        {messages: [{role: "user", content: $p}], max_tokens: $n,
+         temperature: 0, top_k: 1, top_p: 1, repeat_penalty: 1, seed: 1,
+         stream: false, logprobs: true, top_logprobs: 5,
+         chat_template_kwargs: $kw}')
 
     # one engine at a time: proteus first, then the server.
     if [ "$m" = raw ]; then
@@ -181,8 +219,11 @@ cmp_model() {
     fi
 
     # shellcheck disable=SC2086
+    # 9<&-: the server must not keep the one-at-a-time lock if it outlives
+    # this script (an interrupt kills it through cleanup)
+    # shellcheck disable=SC2086
     "$SRV" $SRV_ARGS -m "$model" --host 127.0.0.1 --port "$port" -t "$THREADS" -c 2048 \
-        >"$tmp/server.log" 2>&1 &
+        >"$tmp/server.log" 2>&1 9<&- &
     srv_pid=$!
 
     ready=0
@@ -210,7 +251,7 @@ cmp_model() {
         return 2
     fi
 
-    if [ "$m" = raw ]; then url="/completion"; req=$rawbody; else url="/v1/chat/completions"; req=$body; fi
+    if [ "$m" = raw ]; then url="/completion"; req=$rawbody; else url="/v1/chat/completions"; req=$chatbody; fi
     if ! curl -fsS -H 'Content-Type: application/json' -d "$req" \
             "http://127.0.0.1:$port$url" >"$tmp/llama.json" 2>"$tmp/curl.err"; then
         kill "$srv_pid" 2>/dev/null || true
@@ -258,25 +299,28 @@ cmp_model() {
         b=$(wc -c <"$tmp/llama.txt")
         if [ "$a" -lt "$b" ]; then off=$a; else off=$b; fi
     fi
-    ptail=$(cut -c$((off + 1))- "$tmp/proteus.txt" | cut -c1-60)
-    ltail=$(cut -c$((off + 1))- "$tmp/llama.txt" | cut -c1-60)
+    # cut by bytes, so a non-ASCII tail still starts at the byte that differs
+    ptail=$(LC_ALL=C cut -c$((off + 1))- "$tmp/proteus.txt" | LC_ALL=C cut -c1-60)
+    ltail=$(LC_ALL=C cut -c$((off + 1))- "$tmp/llama.txt" | LC_ALL=C cut -c1-60)
 
-    echo "  diff    $label: the texts part after $off character(s)"
+    echo "  diff    $label: the texts part after $off byte(s)"
     echo "          proteus: $ptail"
     echo "          llama:   $ltail"
 
     idx=""
-    if LC_ALL=C grep -q '[^ -~]' "$tmp/llama.txt" "$tmp/proteus.txt"; then
-        echo "          (not ASCII: no token index)"
+    if [ "$m" = raw ]; then
+        # a token can hold a newline, so count bytes, not lines
+        idx=$(jq -r '[.completion_probabilities[]?.bytes | length] | @tsv' "$tmp/llama.json" 2>/dev/null |
+              LC_ALL=C awk -v off="$off" 'BEGIN{FS="\t"} { n=0; for (i=1;i<=NF;i++) { n+=$i; if (off<n) { print i; exit } } }')
     else
-        if [ "$m" = raw ]; then
-            # a token can hold a newline, so count bytes, not lines
-            idx=$(jq -r '[.completion_probabilities[]?.bytes | length] | @tsv' "$tmp/llama.json" 2>/dev/null |
-                  LC_ALL=C awk -v off="$off" 'BEGIN{FS="\t"} { n=0; for (i=1;i<=NF;i++) { n+=$i; if (off<n) { print i; exit } } }')
-        else
-            idx=$(jq -r '[.choices[0].logprobs.content[]?.token] | @tsv' "$tmp/llama.json" 2>/dev/null |
-                  LC_ALL=C awk -v off="$off" 'BEGIN{FS="\t"} { n=0; for (i=1;i<=NF;i++) { n+=length($i); if (off<n) { print i; exit } } }')
-        fi
+        # the logprob items carry the token's bytes, so a non-ASCII reply
+        # counts in bytes too, and a token that holds half of a UTF-8
+        # character still adds the bytes the text has; a server without
+        # the bytes field falls back to the token text's byte length
+        idx=$(jq -r '[.choices[0].logprobs.content[]? |
+                      (if .bytes then (.bytes | length)
+                       else ((.token // "") | utf8bytelength) end)] | @tsv' "$tmp/llama.json" 2>/dev/null |
+              LC_ALL=C awk -v off="$off" 'BEGIN{FS="\t"} { n=0; for (i=1;i<=NF;i++) { n+=$i; if (off<n) { print i; exit } } }')
     fi
 
     if [ -z "$idx" ]; then
