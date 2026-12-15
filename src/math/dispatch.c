@@ -13,7 +13,10 @@ static const mh_type_info k_types[] = {
     [MH_T_Q4_0] = { sizeof(mh_block_q4_0), MH_QK,   "Q4_0" },
     [MH_T_Q5_0] = { sizeof(mh_block_q5_0), MH_QK,   "Q5_0" },
     [MH_T_Q8_0] = { sizeof(mh_block_q8_0), MH_QK,   "Q8_0" },
+    [MH_T_Q2_K] = { sizeof(mh_block_q2_k), MH_QK_K, "Q2_K" },
+    [MH_T_Q3_K] = { sizeof(mh_block_q3_k), MH_QK_K, "Q3_K" },
     [MH_T_Q4_K] = { sizeof(mh_block_q4_k), MH_QK_K, "Q4_K" },
+    [MH_T_Q5_K] = { sizeof(mh_block_q5_k), MH_QK_K, "Q5_K" },
     [MH_T_Q6_K] = { sizeof(mh_block_q6_k), MH_QK_K, "Q6_K" },
     [MH_T_BF16] = { 2,                     1,   "BF16" },
 };

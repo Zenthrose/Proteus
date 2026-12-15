@@ -6,6 +6,22 @@ int fwd_ple_prepare(mh_ctx *c, const int *tokens, int n, fwd_slice *s);  /* fwd_
 
 int g_fwd_layer_limit;   /* 0: every layer. --refcheck sets a smaller count. */
 
+/* The first weight tensor of a layer, whatever block style it uses. The forward
+ * loop asks the store for it one layer ahead so the read overlaps the layer
+ * that is still computing. */
+static int fwd_layer_head(const mh_ctx *c, int l)
+{
+    const mh_model *m = c->m;
+    if (l < 0 || l >= c->n_layer) return -1;
+    if (m->idx_attn_q && m->idx_attn_q[l] >= 0) return m->idx_attn_q[l];
+    if (m->idx_conv_in && m->idx_conv_in[l] >= 0) return m->idx_conv_in[l];
+    if (m->idx_kv_a && m->idx_kv_a[l] >= 0) return m->idx_kv_a[l];
+    if (m->idx_attn_k && m->idx_attn_k[l] >= 0) return m->idx_attn_k[l];
+    if (m->idx_attn_v && m->idx_attn_v[l] >= 0) return m->idx_attn_v[l];
+    if (m->idx_ffn_gate && m->idx_ffn_gate[l] >= 0) return m->idx_ffn_gate[l];
+    return -1;
+}
+
 void fwd_slice_make(mh_ctx *c, int n, fwd_slice *s)
 {
     const size_t step = (size_t)c->bat_dim;
@@ -33,11 +49,15 @@ static int fwd_forward_vl_core(mh_ctx *c, const int *tokens, int n, int pos,
     const mh_model *m = c->m;
     const float *embd = (vl && vl->embd) ? vl->embd : NULL;
 
+    /* On the first pass, choose the selective resident tensors when the file
+     * streams: hot weights stay in ram while the rest still comes from disk. */
+    ws_plan_model(c->ws, &m->g);
+
     fwd_slice s;
     fwd_slice_make(c, n, &s);
     c->pos3 = (vl && vl->pos3) ? vl->pos3 : NULL;
 
-    fwd_warm(c, m->idx_attn_q[0]);
+    fwd_warm(c, fwd_layer_head(c, 0));
     for (int i = 0; i < n; i++) {
         if (embd && vl->is_img && vl->is_img[i]) {
             memcpy(s.xb[i], embd + (size_t)i * (size_t)c->n_embd,
@@ -63,6 +83,10 @@ static int fwd_forward_vl_core(mh_ctx *c, const int *tokens, int n, int pos,
     const int n_run = (g_fwd_layer_limit > 0 && g_fwd_layer_limit < c->n_layer)
                           ? g_fwd_layer_limit : c->n_layer;
     for (int l = 0; l < n_run; l++) {
+        /* Cross-layer prefetch: ask for the next layer's first tensor before
+         * this layer starts, so its read overlaps the current layer. The
+         * lookahead queue keeps it in order behind the current tensor. */
+        if (l + 1 < n_run) fwd_warm(c, fwd_layer_head(c, l + 1));
         if (fwd_layer_run(c, l, pos, &s) != 0) {
             c->pos3 = NULL;
             return -1;

@@ -1409,7 +1409,10 @@ const mh_backend mh_be_avx2 = {
     .matvec_q4_0 = x_mv_q4_0,
     .matvec_q5_0 = x_mv_q5_0,
     .matvec_q8_0 = x_mv_q8_0,
+    .matvec_q2_k = mh_mv_q2_k_fused,
+    .matvec_q3_k = mh_mv_q3_k_fused,
     .matvec_q4_k = x_mv_q4_k,
+    .matvec_q5_k = mh_mv_q5_k_fused,
     /* the int8 kernel lives in its own translation unit; the caller checks
      * g_int8_act, g_cpu.avx_vnni and mh_vnni_entry_ok() (the object's own
      * plain-code check) before it is used, and the kernel checks again */
@@ -1435,6 +1438,9 @@ const mh_backend mh_be_avx2 = {
     .matvec_q8_0_2 = x2_mv_q8_0,
     .matvec_q4_k_2 = x2_mv_q4_k,
     .matvec_q6_k_2 = x2_mv_q6_k,
+    .matvec_q2_k_2 = mh_mv_q2_k_2,
+    .matvec_q3_k_2 = mh_mv_q3_k_2,
+    .matvec_q5_k_2 = mh_mv_q5_k_2,
     .matvec_q4_k_4 = x4_mv_q4_k,
     .matvec_q4_k_batch = xb_mv_q4_k8,
     .matvec_q6_k_batch = xb_mv_q6_k,

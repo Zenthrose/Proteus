@@ -15,6 +15,20 @@ typedef struct {
     int      rank;
 } rank_slot;
 
+/* Pre-tokenizer families. The split rules follow tokenizer.ggml.pre the way
+ * llama.cpp picks its LLAMA_VOCAB_PRE_TYPE_* table: piece boundaries stop BPE
+ * merges from crossing words, digits, punctuation or newlines. */
+typedef enum {
+    TOK_PRE_NONE = 0,
+    TOK_PRE_DEEPSEEK_CODER,  /* [\r\n], \s?\p{L}+, \p{P}+, CJK, digit */
+    TOK_PRE_LLAMA3,          /* llama-bpe, llama3, lfm2, phi3, glm4: digit runs of 3 */
+    TOK_PRE_QWEN2,           /* qwen2/qwen3, kimi-k2: one digit per piece */
+    TOK_PRE_QWEN35,          /* qwen35/qwen4: marks stay with letters */
+    TOK_PRE_GPT2,            /* gpt2/gpt-2/phi-2: whole digit runs */
+    TOK_PRE_TEKKEN,          /* tekken/mistral: case-split words, one digit */
+    TOK_PRE_GEMMA4           /* gemma/gemma2/gemma3/gemma4: newline runs only */
+} tok_pre_kind;
+
 struct mh_tokenizer {
     const mh_gguf *g;
     tok_slot  *toks;
@@ -25,7 +39,7 @@ struct mh_tokenizer {
     mh_arena  *ar;
     int        spm;
     int        gpt2;
-    int        pre_dsc;       /* deepseek-coder pre-tokenizer: split into words first */
+    int        pre;           /* tok_pre_kind picked from tokenizer.ggml.pre */
     char       b2s[256][8];   /* byte -> the code point text the vocab uses */
     int        cp2b[512];     /* code point -> byte, -1 when unused */
     /* control tokens such as <start_of_turn>: they are matched as one piece
@@ -146,12 +160,52 @@ mh_tokenizer *tok_init(const mh_gguf *g)
     }
 
     /* The model file names its tokenizer, and the name picks the split rules.
-     * This file omits tokenizer.ggml.pre, so the model name stands in for it. */
-    t->pre_dsc = 0;
-    if (t->gpt2) {
-        if (strcmp(g->tok_pre, "deepseek-coder") == 0) t->pre_dsc = 1;
-        else if (g->tok_pre[0] == 0 && strstr(g->name, "deepseek-coder")) t->pre_dsc = 1;
+     * This file omits tokenizer.ggml.pre for deepseek-coder, so the model name
+     * stands in for it. Unknown names keep the old single-pass merge, so a new
+     * file does not silently get the wrong splitter. */
+    t->pre = TOK_PRE_NONE;
+    if (strcmp(g->tok_pre, "deepseek-coder") == 0) t->pre = TOK_PRE_DEEPSEEK_CODER;
+    else if (g->tok_pre[0] == 0) {
+        if (strstr(g->name, "deepseek-coder")) t->pre = TOK_PRE_DEEPSEEK_CODER;
+    } else if (strcmp(g->tok_pre, "llama-bpe") == 0 ||
+               strcmp(g->tok_pre, "llama3") == 0 ||
+               strcmp(g->tok_pre, "llama-v3") == 0 ||
+               strcmp(g->tok_pre, "llama4") == 0 ||
+               strcmp(g->tok_pre, "lfm2") == 0 ||
+               strcmp(g->tok_pre, "phi-3") == 0 ||
+               strcmp(g->tok_pre, "phi3") == 0 ||
+               strcmp(g->tok_pre, "glm4") == 0 ||
+               strcmp(g->tok_pre, "chatglm-bpe") == 0 ||
+               strcmp(g->tok_pre, "deepseek") == 0 ||
+               strcmp(g->tok_pre, "deepseek-llm") == 0 ||
+               strcmp(g->tok_pre, "deepseek-v3") == 0) {
+        if (t->gpt2) t->pre = TOK_PRE_LLAMA3;
+    } else if (strcmp(g->tok_pre, "qwen2") == 0 ||
+               strcmp(g->tok_pre, "qwen3") == 0 ||
+               strcmp(g->tok_pre, "kimi-k2") == 0 ||
+               strcmp(g->tok_pre, "deepseek-r1-qwen") == 0) {
+        if (t->gpt2) t->pre = TOK_PRE_QWEN2;
+    } else if (strcmp(g->tok_pre, "qwen35") == 0 ||
+               strcmp(g->tok_pre, "qwen4") == 0) {
+        if (t->gpt2) t->pre = TOK_PRE_QWEN35;
+    } else if (strcmp(g->tok_pre, "gpt2") == 0 ||
+               strcmp(g->tok_pre, "gpt-2") == 0 ||
+               strcmp(g->tok_pre, "phi-2") == 0 ||
+               strcmp(g->tok_pre, "phi2") == 0) {
+        if (t->gpt2) t->pre = TOK_PRE_GPT2;
+    } else if (strcmp(g->tok_pre, "tekken") == 0 ||
+               strcmp(g->tok_pre, "mistral") == 0) {
+        if (t->gpt2) t->pre = TOK_PRE_TEKKEN;
+    } else if (strcmp(g->tok_pre, "gemma") == 0 ||
+               strcmp(g->tok_pre, "gemma2") == 0 ||
+               strcmp(g->tok_pre, "gemma3") == 0 ||
+               strcmp(g->tok_pre, "gemma4") == 0) {
+        t->pre = TOK_PRE_GEMMA4;
     }
+    /* Gemma 4 files name the tokenizer model gemma4 and leave the pre key
+     * empty; llama.cpp selects the same newline-run splitter there. */
+    if (t->pre == TOK_PRE_NONE && strcmp(g->tok_model, "gemma4") == 0)
+        t->pre = TOK_PRE_GEMMA4;
 
     /* byte level BPE: every byte is one symbol, written as a printable code
      * point so the vocabulary can hold it. 0x20 -> U+0120 and so on. */
@@ -245,6 +299,20 @@ void tok_free(mh_tokenizer *t)
 }
 
 int tok_vocab_size(const mh_tokenizer *t) { return t->g->n_tokens; }
+const char *tok_pre_name(const mh_tokenizer *t)
+{
+    if (!t) return "none";
+    switch ((tok_pre_kind)t->pre) {
+    case TOK_PRE_DEEPSEEK_CODER: return "deepseek-coder";
+    case TOK_PRE_LLAMA3: return "llama3";
+    case TOK_PRE_QWEN2: return "qwen2";
+    case TOK_PRE_QWEN35: return "qwen35";
+    case TOK_PRE_GPT2: return "gpt2";
+    case TOK_PRE_TEKKEN: return "tekken";
+    case TOK_PRE_GEMMA4: return "gemma4";
+    case TOK_PRE_NONE: default: return "none";
+    }
+}
 int tok_bos(const mh_tokenizer *t) { return t->g->bos; }
 int tok_eos(const mh_tokenizer *t) { return t->g->eos; }
 
@@ -643,6 +711,341 @@ static void dsc_digits(const char *text, size_t s, size_t e, dsc_piece *out, int
     dsc_emit(out, n, cap, run, e);
 }
 
+/* ---- general pre-tokenizers ---------------------------------------------
+ * The families below follow tokenizer.ggml.pre. They are hand-written scans of
+ * the common HuggingFace split regexes: no regex library is linked. Each piece
+ * goes through the BPE merges on its own, so a merge cannot cross a word,
+ * number, punctuation or newline boundary the model never saw in training. */
+
+static int pre_is_mark(uint32_t c)
+{
+    return (c >= 0x0300 && c <= 0x036F) || (c >= 0x0483 && c <= 0x0489) ||
+           (c >= 0x0591 && c <= 0x05BD) || (c >= 0x064B && c <= 0x065F) ||
+           (c >= 0x0900 && c <= 0x0903) || (c >= 0x093A && c <= 0x094F) ||
+           (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) ||
+           (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE20 && c <= 0xFE2F);
+}
+
+static int pre_is_num(uint32_t c)
+{
+    if (c >= '0' && c <= '9') return 1;
+    return (c >= 0x0660 && c <= 0x0669) || (c >= 0x06F0 && c <= 0x06F9) ||
+           (c >= 0x0966 && c <= 0x096F) || (c >= 0x09E6 && c <= 0x09EF) ||
+           (c >= 0x0A66 && c <= 0x0A6F) || (c >= 0x0BE6 && c <= 0x0BEF) ||
+           (c >= 0x0C66 && c <= 0x0C6F) || (c >= 0x0E50 && c <= 0x0E59) ||
+           (c >= 0x1040 && c <= 0x1049) || (c >= 0xFF10 && c <= 0xFF19);
+}
+
+static int pre_is_lower(uint32_t c)
+{
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c == 0xDF || (c >= 0xE0 && c <= 0xF6) || (c >= 0xF8 && c <= 0xFF)) return 1;
+    if (c >= 0x03B1 && c <= 0x03C9) return 1;
+    if (c >= 0x0430 && c <= 0x044F) return 1;
+    if (c >= 0x0561 && c <= 0x0586) return 1;
+    return 0;
+}
+
+static size_t pre_cp_end(const char *text, size_t e, size_t i)
+{
+    size_t p = i;
+    (void)dsc_next(text, e, &p);
+    return p > i ? p : i + 1;
+}
+
+static int pre_letter_class(uint32_t c, int marks)
+{
+    return dsc_letter(c) || (marks && pre_is_mark(c));
+}
+
+static int pre_other_class(uint32_t c, int marks)
+{
+    return !dsc_ws(c) && !dsc_letter(c) && !pre_is_num(c) &&
+           !(marks && pre_is_mark(c));
+}
+
+/* contraction alternative at the start of a word: 's 't 're 've 'm 'll 'd,
+ * case-insensitive, as in the GPT-2 and Llama 3 split regexes */
+static size_t pre_contraction(const char *text, size_t e, size_t i)
+{
+    if (text[i] != '\'' || i + 1 >= e) return 0;
+    char a = text[i + 1];
+    if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return i + 2;
+    if (i + 2 < e) {
+        char b = text[i + 2];
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') ||
+            (a == 'l' && b == 'l')) return i + 3;
+    }
+    return 0;
+}
+
+/* [^\r\n\p{L}\p{N}]?\p{L}+ : one optional non-letter prefix, then letters */
+static size_t pre_word_opt(const char *text, size_t e, size_t i, int marks)
+{
+    size_t p = i;
+    uint32_t c = dsc_next(text, e, &p);
+    if (pre_letter_class(c, marks)) {
+        while (p < e) {
+            size_t q = p;
+            uint32_t d = dsc_next(text, e, &q);
+            if (!pre_letter_class(d, marks)) break;
+            p = q;
+        }
+        return p;
+    }
+    if (c == '\r' || c == '\n' || pre_is_num(c)) return 0;
+    if (p >= e) return 0;
+    size_t q = p;
+    uint32_t d = dsc_next(text, e, &q);
+    if (!pre_letter_class(d, marks)) return 0;
+    p = q;
+    while (p < e) {
+        size_t r = p;
+        uint32_t x = dsc_next(text, e, &r);
+        if (!pre_letter_class(x, marks)) break;
+        p = r;
+    }
+    return p;
+}
+
+/* GPT-2's optional-space word alternative */
+static size_t pre_word_gpt(const char *text, size_t e, size_t i)
+{
+    size_t p = i;
+    if (text[p] == ' ') {
+        p++;
+        if (p >= e) return 0;
+    }
+    size_t q = p;
+    uint32_t c = dsc_next(text, e, &q);
+    if (!dsc_letter(c)) return 0;
+    p = q;
+    while (p < e) {
+        size_t r = p;
+        uint32_t d = dsc_next(text, e, &r);
+        if (!dsc_letter(d)) break;
+        p = r;
+    }
+    return p;
+}
+
+/* ?[^\s\p{L}\p{N}]+[\r\n]* (or with '/'), the punctuation and symbol run */
+static size_t pre_other_opt(const char *text, size_t e, size_t i, int marks,
+                            int trail_slash)
+{
+    size_t p = i;
+    if (text[i] == ' ') {
+        p = i + 1;
+        if (p >= e) return 0;
+    }
+    size_t q = p;
+    uint32_t c = dsc_next(text, e, &q);
+    if (!pre_other_class(c, marks)) return 0;
+    p = q;
+    while (p < e) {
+        size_t r = p;
+        uint32_t d = dsc_next(text, e, &r);
+        if (!pre_other_class(d, marks)) break;
+        p = r;
+    }
+    while (p < e) {
+        unsigned char ch = (unsigned char)text[p];
+        if (ch != '\r' && ch != '\n' && !(trail_slash && ch == '/')) break;
+        p++;
+    }
+    return p;
+}
+
+/* \p{N}{max_digits}, with max_digits 0 for a whole number run */
+static size_t pre_numbers(const char *text, size_t e, size_t i, int max_digits)
+{
+    size_t p = i;
+    int n = 0;
+    while (p < e) {
+        size_t q = p;
+        uint32_t c = dsc_next(text, e, &q);
+        if (!pre_is_num(c)) break;
+        p = q;
+        n++;
+        if (max_digits > 0 && n >= max_digits) break;
+    }
+    return n > 0 ? p : 0;
+}
+
+/* whitespace alternatives shared by the GPT-2/Llama/Qwen/Tekken regexes:
+ *   \s*[\r\n]+   whitespace that ends at the last newline in the run
+ *   \s+(?!\S)    a run before a word loses its last character (all but one
+ *                space splits off as its own piece)
+ *   \s+          every other whitespace run */
+static size_t pre_whitespace(const char *text, size_t e, size_t i, int mode)
+{
+    size_t p = i, prev = i, last_nl = i;
+    while (p < e) {
+        size_t q = p;
+        uint32_t c = dsc_next(text, e, &q);
+        if (!dsc_ws(c)) break;
+        prev = p;
+        p = q;
+        if (c == '\r' || c == '\n') last_nl = p;
+    }
+    if (p == i) return 0;
+    if (mode == 0) return last_nl > i ? last_nl : 0;         /* \s*[\r\n]+ */
+    if (mode == 1) {                                         /* \s+(?!\S) */
+        if (p >= e) return p;                               /* run reaches text end */
+        return prev > i ? prev : 0;                         /* drop the last cp */
+    }
+    return p;                                               /* \s+ */
+}
+
+static size_t pre_tekken_word(const char *text, size_t e, size_t i)
+{
+    size_t p = i;
+    uint32_t c = dsc_next(text, e, &p);
+    if (!pre_letter_class(c, 1)) {
+        if (c == '\r' || c == '\n' || pre_is_num(c)) return 0;
+        if (p >= e) return 0;
+        size_t q = p;
+        uint32_t d = dsc_next(text, e, &q);
+        if (!pre_letter_class(d, 1)) return 0;
+        p = q;
+        c = d;
+    }
+    /* First group: lowercase/marks, or upper/marks followed by lower/marks */
+    size_t j = p;
+    if (pre_is_lower(c) || pre_is_mark(c)) {
+        while (j < e) {
+            size_t q = j;
+            uint32_t d = dsc_next(text, e, &q);
+            if (!(pre_is_lower(d) || pre_is_mark(d))) break;
+            j = q;
+        }
+        return j;
+    }
+    while (j < e) {
+        size_t q = j;
+        uint32_t d = dsc_next(text, e, &q);
+        if (pre_is_lower(d)) break;
+        if (!pre_letter_class(d, 1)) { j = j; break; }
+        j = q;
+    }
+    if (j < e) {
+        size_t q = j;
+        uint32_t d = dsc_next(text, e, &q);
+        if (pre_is_lower(d)) {
+            j = q;
+            while (j < e) {
+                size_t r = j;
+                uint32_t x = dsc_next(text, e, &r);
+                if (!(pre_is_lower(x) || pre_is_mark(x))) break;
+                j = r;
+            }
+        }
+    }
+    return j;
+}
+
+static size_t pre_next_piece(tok_pre_kind kind, const char *text, size_t e, size_t i)
+{
+    if (kind == TOK_PRE_GEMMA4) {
+        if (text[i] == '\n') {
+            size_t p = i;
+            while (p < e && text[p] == '\n') p++;
+            return p;
+        }
+        size_t p = i;
+        while (p < e && text[p] != '\n') p++;
+        return p;
+    }
+    if (kind == TOK_PRE_GPT2) {
+        size_t c = pre_contraction(text, e, i);
+        if (c) return c;
+        if (text[i] == ' ') {
+            size_t p = i + 1;
+            if (p < e) {
+                size_t q = p;
+                uint32_t ch = dsc_next(text, e, &q);
+                if (dsc_letter(ch)) {
+                    while (q < e) {
+                        size_t r = q; uint32_t d = dsc_next(text, e, &r);
+                        if (!dsc_letter(d)) break;
+                        q = r;
+                    }
+                    return q;
+                }
+                if (pre_is_num(ch)) return pre_numbers(text, e, p, 0);
+                if (pre_other_class(ch, 0)) return pre_other_opt(text, e, i, 0, 0);
+            }
+        }
+        size_t p = pre_word_gpt(text, e, i);
+        if (p) return p;
+        p = pre_numbers(text, e, i, 0);
+        if (p) return p;
+        p = pre_other_opt(text, e, i, 0, 0);
+        if (p) return p;
+        p = pre_whitespace(text, e, i, 1);
+        if (p) return p;
+        p = pre_whitespace(text, e, i, 2);
+        if (p) return p;
+        return pre_cp_end(text, e, i);
+    }
+    if (kind == TOK_PRE_TEKKEN) {
+        size_t p = pre_tekken_word(text, e, i);
+        if (p) return p;
+        p = pre_numbers(text, e, i, 1);
+        if (p) return p;
+        p = pre_other_opt(text, e, i, 0, 1);
+        if (p) return p;
+        p = pre_whitespace(text, e, i, 0);
+        if (p) return p;
+        p = pre_whitespace(text, e, i, 1);
+        if (p) return p;
+        p = pre_whitespace(text, e, i, 2);
+        if (p) return p;
+        return pre_cp_end(text, e, i);
+    }
+    /* LLAMA3, QWEN2, QWEN35 */
+    int marks = kind == TOK_PRE_QWEN35;
+    int digits = kind == TOK_PRE_LLAMA3 ? 3 : 1;
+    size_t p = pre_contraction(text, e, i);
+    if (p) return p;
+    p = pre_word_opt(text, e, i, marks);
+    if (p) return p;
+    p = pre_numbers(text, e, i, digits);
+    if (p) return p;
+    p = pre_other_opt(text, e, i, marks, 0);
+    if (p) return p;
+    p = pre_whitespace(text, e, i, 0);
+    if (p) return p;
+    p = pre_whitespace(text, e, i, 1);
+    if (p) return p;
+    p = pre_whitespace(text, e, i, 2);
+    if (p) return p;
+    return pre_cp_end(text, e, i);
+}
+
+static int encode_plain_split(const mh_tokenizer *t, const char *text, size_t len,
+                              int *ids, int max_ids)
+{
+    dsc_piece *a = mh_alloc(sizeof(dsc_piece) * (len + 1));
+    if (!a) return encode_bpe(t, text, len, ids, max_ids);
+    int n = 0;
+    for (size_t i = 0; i < len && n < (int)len + 1;) {
+        size_t j = pre_next_piece((tok_pre_kind)t->pre, text, len, i);
+        if (j <= i) j = pre_cp_end(text, len, i);
+        a[n].s = i;
+        a[n].e = j;
+        n++;
+        i = j;
+    }
+    int count = 0;
+    for (int k = 0; k < n && count < max_ids; k++)
+        count += encode_bpe(t, text + a[k].s, a[k].e - a[k].s, ids + count, max_ids - count);
+    free(a);
+    return count;
+}
+
 /* split text into pre-tokenizer pieces, then run the merges on each piece */
 static int encode_plain_pre(const mh_tokenizer *t, const char *text, size_t len,
                             int *ids, int max_ids)
@@ -680,7 +1083,8 @@ static int encode_plain(const mh_tokenizer *t, const char *text, size_t len,
 {
     if (len == 0 || max_ids <= 0) return 0;
     if (len > 32768) len = 32768;
-    if (t->pre_dsc) return encode_plain_pre(t, text, len, ids, max_ids);
+    if (t->pre == TOK_PRE_DEEPSEEK_CODER) return encode_plain_pre(t, text, len, ids, max_ids);
+    if (t->pre != TOK_PRE_NONE) return encode_plain_split(t, text, len, ids, max_ids);
     return encode_bpe(t, text, len, ids, max_ids);
 }
 

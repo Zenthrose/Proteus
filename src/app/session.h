@@ -22,9 +22,10 @@ typedef struct {
 } mh_stats;
 
 typedef struct {
-    void (*on_token)(void *ud, const char *text);        /* display text only */
+    void (*on_token)(void *ud, const char *text);        /* visible answer text only */
     void (*on_status)(void *ud, const char *what);       /* "prefill" "decode" */
     void *ud;
+    void (*on_reasoning)(void *ud, const char *text);    /* think-block text only */
 } mh_gen_cb;
 
 typedef struct {
@@ -42,9 +43,19 @@ typedef struct {
     int    direct;      /* -1: pick from the file size, 0: buffered, 1: O_DIRECT */
     float  rope_scale;  /* >0: override the file's linear rope scale */
     int    no_bos;      /* 1: never add the bos token, even when the file asks */
+#define MH_SESSION_MAX_STOPS 8
+#define MH_SESSION_MAX_BIAS 64
     int    top_k;       /* 0: 40 */
     float  repeat_penalty;  /* 0: 1.05, and 1.0 for a greedy turn */
     unsigned seed;      /* 0: 1234 */
+    float  min_p, presence_penalty, frequency_penalty, typical_p;
+    const char *stop[MH_SESSION_MAX_STOPS];
+    int    n_stops;
+    const char *grammar;      /* GBNF text, or NULL */
+    const char *json_schema;  /* JSON schema text, or NULL */
+    const int *bias_ids;
+    const float *bias_values;
+    int    n_bias;
 } mh_session_opts;
 
 /* n_ctx 0 means the longest context the memory plan can hold. threads 0 means
@@ -58,6 +69,8 @@ const char *session_model(const mh_session *s);
 const char *session_arch(const mh_session *s);
 const char *session_backend(const mh_session *s);
 int         session_ctx(const mh_session *s);
+/* Reasoning text from the last turn (without the think markers), or "". */
+const char *session_last_reasoning(const mh_session *s);
 /* tokens the text takes in this model's tokenizer; -1 when it cannot be sized */
 int         session_token_count(mh_session *s, const char *text);
 /* The same count, but it stops as soon as the text is known to be over
@@ -119,6 +132,9 @@ int session_speak(mh_session *s, const char *text, const char *voice,
                   float temp, unsigned seed, char *err, size_t errcap);
 void session_cancel(mh_session *s);
 int  session_busy(const mh_session *s);
+/* Per-request sampling override for the next turns (HTTP server). */
+void session_set_turn_sampling(mh_session *s, int top_k, float repeat_penalty,
+                               unsigned seed);
 /* drop the kept token history, so the next turn prefills from zero */
 void session_reset_history(mh_session *s);
 

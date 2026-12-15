@@ -20,6 +20,30 @@ typedef struct {
     int8_t   qs[32];
 } mh_block_q8_0;                 /* 34 bytes, 32 weights */
 
+/* K-quants: 256 weights per super block. The field order is the on-disk
+ * GGUF/ggml layout, not a local choice. */
+typedef struct {
+    uint8_t  scales[16];             /* 16 groups of 16: low nibble scale, high nibble min */
+    uint8_t  qs[64];                 /* 2 bits per weight */
+    uint16_t d;                      /* super block scale */
+    uint16_t dmin;                   /* super block min scale */
+} mh_block_q2_k;                 /* 84 bytes, 256 weights */
+
+typedef struct {
+    uint8_t  hmask[32];              /* high bit of each 3-bit weight */
+    uint8_t  qs[64];                 /* low 2 bits of each weight */
+    uint8_t  scales[12];             /* 16 signed 6-bit scales, packed */
+    uint16_t d;                      /* super block scale */
+} mh_block_q3_k;                 /* 110 bytes, 256 weights */
+
+typedef struct {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t  scales[12];             /* 8 groups of 32: 6-bit scale and min */
+    uint8_t  qh[32];                 /* high bit of each 5-bit weight */
+    uint8_t  qs[128];                /* 4 low bits per weight */
+} mh_block_q5_k;                 /* 176 bytes, 256 weights */
+
 typedef struct {
     uint16_t d;
     uint16_t dmin;
@@ -47,7 +71,10 @@ enum {
     MH_T_Q4_0 = 2,
     MH_T_Q5_0 = 6,
     MH_T_Q8_0 = 8,
+    MH_T_Q2_K = 10,
+    MH_T_Q3_K = 11,
     MH_T_Q4_K = 12,
+    MH_T_Q5_K = 13,
     MH_T_Q6_K = 14,
     MH_T_BF16 = 30
 };
@@ -148,6 +175,9 @@ typedef struct mh_backend {
     void (*matvec_q5_0)(float *y, const void *W, const float *x, int n_out, int n_in);
     void (*matvec_q8_0)(float *y, const void *W, const float *x, int n_out, int n_in);
     void (*matvec_q4_k)(float *y, const void *W, const float *x, int n_out, int n_in);
+    void (*matvec_q2_k)(float *y, const void *W, const float *x, int n_out, int n_in);
+    void (*matvec_q3_k)(float *y, const void *W, const float *x, int n_out, int n_in);
+    void (*matvec_q5_k)(float *y, const void *W, const float *x, int n_out, int n_in);
     /* Opt-in only, and only on a cpu with AVX-VNNI: int8 activations, about
      * 1e-3 relative error. NULL means the backend has no such kernel, and the
      * float kernel above keeps the 2e-5 rule. */
@@ -199,6 +229,9 @@ typedef struct mh_backend {
     void (*matvec_q8_0_2)(float *, float *, const void *, const float *, const float *, int, int);
     void (*matvec_q4_k_2)(float *, float *, const void *, const float *, const float *, int, int);
     void (*matvec_q6_k_2)(float *, float *, const void *, const float *, const float *, int, int);
+    void (*matvec_q2_k_2)(float *, float *, const void *, const float *, const float *, int, int);
+    void (*matvec_q3_k_2)(float *, float *, const void *, const float *, const float *, int, int);
+    void (*matvec_q5_k_2)(float *, float *, const void *, const float *, const float *, int, int);
 
     /* Four tokens, one weight decode. Same idea as the pair slot, one step
      * further: eight accumulator registers are live at once. */

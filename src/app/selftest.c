@@ -12,8 +12,11 @@
 #include "math/math.h"
 #include "math/ref_forward.h"
 #include "model/gguf.h"
+#include "model/grammar.h"
+#include "model/reason.h"
 #include "model/sampler.h"
 #include "model/tokenizer.h"
+#include "model/chat_template.h"
 #include "model/weightstore.h"
 #include "model/ws_internal.h"
 #include "vision/mmproj.h"
@@ -635,6 +638,126 @@ static int selftest_sampler(void)
     return bad;
 }
 
+static int selftest_grammar(void)
+{
+    int bad = 0;
+    printf("\n== grammar and chat template ==\n");
+    char err[256] = { 0 };
+    if (chat_template_selftest(err, sizeof err) != 0) {
+        printf("  chat template: FAIL %s\n", err);
+        bad = 1;
+    } else {
+        printf("  chat template: ok\n");
+    }
+    mh_grammar *g = mh_grammar_parse_gbnf(
+        "root ::= \"{\" \"\\\"ok\\\"\" \":\" (\"true\" | \"false\") \"}\"", NULL, err, sizeof err);
+    if (!g) {
+        printf("  gbnf parse: FAIL %s\n", err);
+        return 1;
+    }
+    int ok1 = mh_grammar_advance_text(g, "{\"ok\":true}", 11) == 0 && mh_grammar_accepts_eos(g);
+    mh_grammar_free(g);
+    g = mh_grammar_parse_gbnf(
+        "root ::= \"{\" \"\\\"ok\\\"\" \":\" (\"true\" | \"false\") \"}\"", NULL, err, sizeof err);
+    int bad1 = g && mh_grammar_advance_text(g, "{\"ok\":nope}", 11) != 0;
+    if (g) mh_grammar_free(g);
+    g = mh_grammar_from_json_schema(
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},"
+        "\"required\":[\"a\"],\"additionalProperties\":false}", err, sizeof err);
+    int ok2 = g && mh_grammar_advance_text(g, "{\"a\":12}", 8) == 0 && mh_grammar_accepts_eos(g);
+    if (g) mh_grammar_free(g);
+    printf("  gbnf accept/reject/json schema: %s %s %s\n",
+           ok1 ? "ok" : "FAIL", bad1 ? "ok" : "FAIL", ok2 ? "ok" : "FAIL");
+    if (!ok1 || !bad1 || !ok2) bad = 1;
+    return bad;
+}
+
+typedef struct {
+    char r[256], c[256];
+    size_t rn, cn;
+} reason_check;
+
+static void reason_check_emit(void *ud, int reasoning, const char *t, size_t n)
+{
+    reason_check *k = ud;
+    char *dst = reasoning ? k->r : k->c;
+    size_t *len = reasoning ? &k->rn : &k->cn;
+    if (*len + n < 255) {
+        memcpy(dst + *len, t, n);
+        *len += n;
+        dst[*len] = 0;
+    }
+}
+
+static int reason_case(const char *in, size_t chunk, const char *want_r, const char *want_c)
+{
+    mh_reason r;
+    reason_check k;
+    memset(&k, 0, sizeof k);
+    mh_reason_init(&r);
+    const size_t len = strlen(in);
+    for (size_t i = 0; i < len; i += chunk) {
+        size_t n = len - i < chunk ? len - i : chunk;
+        mh_reason_feed(&r, in + i, n, reason_check_emit, &k);
+    }
+    mh_reason_finish(&r, reason_check_emit, &k);
+    return strcmp(k.r, want_r) == 0 && strcmp(k.c, want_c) == 0;
+}
+
+static int selftest_reason(void)
+{
+    int bad = 0;
+    printf("\n== reasoning splitter ==\n");
+    struct { const char *in; size_t chunk; const char *r, *c; } cs[] = {
+        { "Hello", 2, "", "Hello" },
+        { "<think>one two</think>\nAnswer", 1, "one two", "\nAnswer" },
+        { "\xe2\x97\x81" "think" "\xe2\x96\xb7" "why"
+          "\xe2\x97\x81" "/think" "\xe2\x96\xb7" "yes", 2, "why", "yes" },
+        { "  \n<think>x</think>", 1, "x", "" },
+        { "hello <think>", 3, "", "hello <think>" },
+        { "<think>unfinished", 1, "unfinished", "" },
+        { " \n\nanswer", 1, "", " \n\nanswer" },
+        { "abc<thi", 2, "", "abc<thi" },
+    };
+    for (size_t i = 0; i < MH_ARRAY_LEN(cs); i++) {
+        if (!reason_case(cs[i].in, cs[i].chunk, cs[i].r, cs[i].c)) {
+            printf("  case %zu: FAIL\n", i);
+            bad = 1;
+        }
+    }
+    printf("  markers, whitespace, chunks: %s\n", bad ? "FAIL" : "pass");
+    {
+        struct { const char *p, *in; size_t chunk; const char *r, *c; } ps[] = {
+            { "ask <think>", "step one</think>answer", 1, "step one", "answer" },
+            { "<think></think>", "plain", 2, "", "plain" },
+            { "<|im_assistant|>assistant<|im_middle|>\xe2\x97\x81" "think" "\xe2\x96\xb7",
+              "reason\xe2\x97\x81" "/think" "\xe2\x96\xb7" "done", 2, "reason", "done" },
+            { "ask <think>", "no close yet", 1, "no close yet", "" },
+            { "<think>x</think> question", "answer", 1, "", "answer" },
+        };
+        int pbad = 0;
+        for (size_t i = 0; i < MH_ARRAY_LEN(ps); i++) {
+            mh_reason r;
+            reason_check k;
+            memset(&k, 0, sizeof k);
+            mh_reason_from_prompt(&r, ps[i].p);
+            const size_t len = strlen(ps[i].in);
+            for (size_t j = 0; j < len; j += ps[i].chunk) {
+                size_t n = len - j < ps[i].chunk ? len - j : ps[i].chunk;
+                mh_reason_feed(&r, ps[i].in + j, n, reason_check_emit, &k);
+            }
+            mh_reason_finish(&r, reason_check_emit, &k);
+            if (strcmp(k.r, ps[i].r) != 0 || strcmp(k.c, ps[i].c) != 0) {
+                printf("  prompt case %zu: FAIL\n", i);
+                pbad = 1;
+            }
+        }
+        printf("  prompt-opened think blocks: %s\n", pbad ? "FAIL" : "pass");
+        bad |= pbad;
+    }
+    return bad;
+}
+
 int run_selftest(void)
 {
     printf("== cpu ==\n");
@@ -682,6 +805,8 @@ int run_selftest(void)
     failures += selftest_store();
     failures += selftest_slot_pin();
     failures += selftest_sampler();
+    failures += selftest_grammar();
+    failures += selftest_reason();
 
     printf("\n== disk (weight streaming speed) ==\n");
     bench_io();
@@ -736,6 +861,9 @@ static double bench_fmt_x(const mh_backend *b, int type, int n_out, int n_in, in
     case MH_T_Q8_0: mv = b->matvec_q8_0; mv2 = b->matvec_q8_0_2; break;
     case MH_T_Q4_K: mv = b->matvec_q4_k; mv2 = b->matvec_q4_k_2; break;
     case MH_T_Q6_K: mv = b->matvec_q6_k; mv2 = b->matvec_q6_k_2; break;
+    case MH_T_Q2_K: mv = b->matvec_q2_k; mv2 = b->matvec_q2_k_2; break;
+    case MH_T_Q3_K: mv = b->matvec_q3_k; mv2 = b->matvec_q3_k_2; break;
+    case MH_T_Q5_K: mv = b->matvec_q5_k; mv2 = b->matvec_q5_k_2; break;
     }
     if (pair ? !mv2 : !mv) return -1.0;
     unsigned char *W = mh_alloc(rb * (size_t)n_out);
@@ -803,7 +931,7 @@ static double bench_q4_k4(const mh_backend *b, int n_out, int n_in)
 static void bench_formats(void)
 {
     const int types[] = { MH_T_F16, MH_T_BF16, MH_T_Q4_0, MH_T_Q4_K, MH_T_Q6_K,
-                          MH_T_Q8_0, MH_T_Q5_0 };
+                          MH_T_Q8_0, MH_T_Q5_0, MH_T_Q2_K, MH_T_Q3_K, MH_T_Q5_K };
     const int n_in = 5632, n_out = 2048;
     printf("\n== quantized matvec, %dx%d, best of 5 (GB/s of weight bytes) ==\n", n_in, n_out);
     const mh_backend *all[] = { &mh_be_scalar, &mh_be_sse2, &mh_be_sse41,
@@ -812,7 +940,7 @@ static void bench_formats(void)
      * prompt slice meets: the second token would otherwise read the same
      * weights from memory again */
     const int n_in2 = 5632, n_out2 = 8192;
-    double one[8][8], two[8][8], base[8][8];
+    double one[8][16], two[8][16], base[8][16];
     for (int i = 0; i < (int)MH_ARRAY_LEN(all); i++) {
         const mh_backend *b = all[i];
         for (int t = 0; t < (int)MH_ARRAY_LEN(types); t++) {

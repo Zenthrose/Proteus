@@ -38,6 +38,20 @@ typedef struct {
     int     *swa;                        /* [n_layer] 1 = sliding window layer */
     int      n_swa;
     float    eps, rope_theta, rope_scale;
+    /* rope scaling: 0 none, 1 linear, 2 yarn, 3 llama3, 4 dynamic. factor and
+     * original_context_length come from the file; the defaults below match
+     * llama.cpp when a key is absent. */
+    int      rope_type;
+    float    rope_factor, rope_orig_ctx, rope_beta_fast, rope_beta_slow;
+    float    rope_mscale, rope_mscale_all_dim, rope_attn_factor;
+    float    rope_low_freq, rope_high_freq;
+    int      rope_finetuned;
+    char     rope_type_name[32];
+    /* attention variants used by newer dense models */
+    float    query_pre_attn_scalar;      /* >0: 1/sqrt(scalar) instead of 1/sqrt(head_dim) */
+    float    attn_logit_softcap;         /* >0: tanh cap on attention scores */
+    /* tokenizer.chat_template: the file's chat template, when it has one */
+    char    *chat_template;
     /* a multimodal rope: one position stream per section, counts in pairs. all
      * zero for the plain rope every other model uses. */
     uint32_t rope_sect[4];
@@ -83,6 +97,11 @@ typedef struct {
     int *idx_ffn_norm, *idx_ffn_gate, *idx_ffn_up, *idx_ffn_down;
     int has_bias;   /* qwen2 style attention biases */
     int *idx_bias_q, *idx_bias_k, *idx_bias_v;
+    /* fused q/k/v projections: a layer with idx_attn_qkv[l] >= 0 reads q, k and
+     * v as row slices of that one tensor instead of three separate matrices. */
+    int *idx_attn_qkv;
+    int *idx_bias_qkv;
+    int  has_qkv;
     /* lfm3: 13 gated short convolution layers between the attention ones. The
      * conv layer has no k/v; nf_kv is the attention width of its own layer. */
     int is_lfm3;
@@ -111,7 +130,12 @@ typedef struct {
     int *idx_layer_scale;
     int *idx_post_attn, *idx_post_ffw, *idx_post_ple, *idx_inp_gate, *idx_proj;
     float embd_scale, logit_softcap;
+    float query_scale, attn_softcap;   /* 0: 1/sqrt(head_dim), and no cap */
     int act_gelu;
+    int has_sandwich;                /* post-attn and post-ffn norms (gemma2/3 dense) */
+    int rope_type;                   /* see mh_gguf.rope_type */
+    float rope_factor, rope_orig_ctx, rope_beta_fast, rope_beta_slow;
+    float rope_mscale, rope_attn_factor, rope_low_freq, rope_high_freq;
 } mh_model;
 
 int  gguf_load(mh_gguf *g, const char *path, char *err, size_t errcap);

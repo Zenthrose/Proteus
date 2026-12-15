@@ -22,6 +22,7 @@ pass and every kernel are in this tree.
     make check          # math, model, parser, paths, cage, agent surface
     make bench
     make repeatcheck    # 128 tokens per model, fails on a repeat loop
+    make reasoncheck    # Kimi reasoning split: CLI and streaming chat (slow)
 
 Each backend is one translation unit with exactly its own ISA flags. There is no
 `-march=native` anywhere.
@@ -72,6 +73,32 @@ keeps the conversation, so the next line continues it. It takes `--image`,
 `--audio` and `--video` too: every line is sent with those assets, and a line
 without the matching markers gets them first. The assets are encoded again at
 every turn, so each turn costs the extra seconds of one tower pass.
+
+`--serve <port>` runs a local HTTP API on `127.0.0.1` only: `/health`,
+`/v1/models`, `/completion` and `/v1/chat/completions`, with SSE token
+streaming when `stream` is true. It uses one model and the same memory plan as
+the CLI.
+
+`--quantize <type> -m <src.gguf> --out <dst.gguf>` rewrites a GGUF file to
+`f32`, `f16`, `bf16`, `q4_0`, `q8_0`, `q4_k`, `q5_k`, `q3_k` or `q2_k`. The
+reader now runs Q5_K, Q3_K and Q2_K weights in every backend.
+
+`--grammar <file>` constrains a reply with GBNF grammar text, and
+`--json-schema <file>` converts a JSON schema to a grammar. Other sampling
+controls are `--min-p`, `--presence-penalty`, `--frequency-penalty`,
+`--typical`, `--stop` (up to 8 strings) and `--logit-bias id=value,...`.
+
+A file that is larger than the memory plan can now keep a selective resident
+part: output and token rows, attention weights, shared experts and hot routed
+experts stay in RAM while the rest still streams. The read queue also looks
+ahead to the next layer. This keeps the low-RAM promise and cuts disk reads.
+
+Model support now includes fused `attn_qkv`, yarn/llama3/dynamic rope scaling,
+generic sliding-window attention, Gemma-style sandwich norms and soft cap, and
+shape-driven support for newer dense and MoE layouts. The tokenizer reads
+common `tokenizer.ggml.pre` split families, and a GGUF `tokenizer.chat_template`
+is rendered with a small built-in Jinja subset before the built-in families
+are used as a fallback.
 
 The tools open a regular file only: a fifo, a socket or a device is refused, so
 an unusual file in the project cannot stall the loop. `run_command` starts only
@@ -327,6 +354,23 @@ model card says. So the assistant turn ends at
 `<|im_assistant|>assistant<|im_middle|>` and nothing may add the marker: a
 prefill there hides a prompt that is one token off.
 
+When a reply starts with `<think>` or `◁think▷`, the session splits the block
+from the answer. The CLI prints reasoning on stderr and the answer on stdout;
+the window still shows the reasoning as it streams. The reply buffer and
+conversation history keep the answer only. The HTTP API returns the reasoning
+in `reasoning_content` on the chat message and on each streaming delta, while
+`content` holds only the answer. A reply with no marker, or a marker inside the
+answer, stays visible content. If the prompt itself leaves a think block open,
+the session starts in reasoning state, so output that starts with reasoning and
+ends at the matching close marker is split the same way. The splitter holds a
+partial marker across token boundaries, so the markers can arrive in pieces.
+
+`tools/reasoncheck.sh` (or `make reasoncheck`) runs the Kimi model through a
+full think block and checks that CLI stdout returns the answer `OK` with the
+reasoning kept separate, and that a streaming `/v1/chat/completions` request
+sends `reasoning_content` chunks before `content`, ends with `OK`, and leaks no
+close marker.
+
 Two details decide whether that works. The file has no `add_bos_token` key and
 its tokenizer is byte level BPE (`tokenizer.ggml.model = gpt2`), so no BOS goes
 in front of the prompt; llama.cpp sends the same 28 ids for the turn above. With
@@ -455,8 +499,9 @@ of any size runs on one tile: the tile kernels take a tail of their own width.
 
 `make check` runs four checks, and none of them needs a model file:
 
-- `--selftest` — every usable backend against the 2e-5 op limit, and the tiny
-  model against a double reference at 2e-4.
+- `--selftest` — every usable backend against the 2e-5 op limit, the tiny
+  model against a double reference at 2e-4, and the grammar, JSON schema,
+  sampler and chat-template checks.
 - `--selftest-model` — writes a tiny GGUF, then checks forward in three model
   styles (plain, latent attention with routed experts, and the lfm3 hybrid of a
   gated short convolution layer and gated attention layers, one of them in a
@@ -494,6 +539,10 @@ Both towers agree with the reference to about 1e-6 relative.
 `tools/bench.sh 3` prints median kernel numbers. A single `--bench` run can land
 30% off, so quote the median.
 
+`tools/reasoncheck.sh` (or `make reasoncheck`) is the end-to-end reasoning
+check for Kimi: it runs CLI chat and a streaming `/v1/chat/completions` request
+through a full think block. It is slow, about a minute, and needs the Kimi file.
+
 `tools/golden.sh` (or `make golden`) sends one fixed prompt to every model,
 greedy, on 4 threads, and compares the reply with `bench/golden/<model>.txt`.
 Media entries cover the towers and prompt paths: `bench/golden/vision.png`
@@ -501,7 +550,10 @@ through LFM3-Omni and its projector for images; `bench/golden/audio.wav`
 through gemma-4-E2B and LFM3-Omni for both audio towers; and the three-frame
 folder `bench/golden/video/` through LFM3-Omni and Qwen3VL for video; and one
 fixed phrase with `--speech` (fixed seed and temperature) compared byte for byte
-with `bench/golden/lfm3-omni-2b-speech.wav` for speech output. All 14 entries
+with `bench/golden/lfm3-omni-2b-speech.wav` for speech output. One extra entry
+runs Kimi in `--chat` mode through its GGUF chat template and compares with
+`bench/golden/kimi-vl-a3b-chat.txt`; the Kimi model entry stays a raw one-shot
+completion. All 15 entries
 must match the baseline. A change to a tower, a marker, the prompt path or the
 speech path fails here even when every internal check still agrees. The baselines belong to one machine and backend;
 `--update` rewrites them after an intended change, and the diff is the record.
@@ -588,20 +640,19 @@ measuring a change, and §8 before repeating an idea that was already dropped.
     src/core     allocation, CPUID, /proc reads
     src/math     backend dispatch, double reference
     src/simd     one folder per ISA, plus the hand-written avx2 dot
-    src/model    GGUF, tokenizer, sampler, streaming weight store
+    src/model    GGUF, tokenizer, chat templates, sampler, grammar, weight store
     src/infer    forward pass: llama, gemma, latent attention, experts
     src/image    PNG, JPEG, BMP, PPM decoding and resize, no library
     src/audio    WAV decode, resample to 16 kHz, gemma4a and lfm3a mel frontends
     src/vision   mmproj reader, vision and audio towers, video frames, prompt
-    src/app      main, session, agent, GUI, the checks
+    src/app      main, session, agent, GUI, HTTP server, quantizer, checks
 
 ## Limits
 
 - x86-64 only, and the window is X11 only.
-- The AVX-512 backend is chosen on a CPU that has it, but it lacks the pair,
-  four-token and batched kernels, so prefill there is slower than on avx2. It has
-  not been run on real AVX-512 hardware, and its int8 kernel is off until it has
-  (see above).
+- The AVX-512 backend now has the pair, four-token and batched kernels, but it
+  has not been run on real AVX-512 hardware, and its int8 kernel is off until it
+  has been checked there (see above).
 - The memory plan keeps at least 8 MiB for the k/v cache, so a tiny model runs on
   a machine with no free memory to spare; a large model still stops with a
   message when its own cache would pass the ceiling. A forward that stops after

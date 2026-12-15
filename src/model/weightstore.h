@@ -54,6 +54,39 @@ typedef struct {
      * the run. Streaming is only for the files that do not fit. */
     unsigned char *resident;
     size_t         resident_bytes;
+    /* Selective resident segments: when the whole file does not fit, the hot
+     * tensors are held here while the rest still streams. Static segments from
+     * ws_plan_model point into one arena; hot routed-expert segments own their
+     * buffers and can be replaced by LRU. */
+    struct mh_ws_seg {
+        uint64_t off;
+        size_t   n;
+        unsigned char *ptr;
+        int      hot;      /* 1: dynamically pinned expert slice, evictable */
+        uint64_t stamp;    /* LRU clock for hot segments */
+    } *seg;
+    int            n_seg, cap_seg;
+    unsigned char *seg_arena;
+    size_t         seg_bytes;      /* bytes held by selective resident segments */
+    size_t         seg_bytes_total; /* arena bytes, for the free below */
+    int            second;         /* ws_open_second: vision projector */
+    int            layout_done;    /* ws_plan_model ran */
+    size_t         hot_budget;     /* bytes reserved for hot expert slices */
+    size_t         hot_bytes;
+    uint64_t       hot_clock;
+    struct {
+        uint64_t off;
+        size_t   n;
+        uint32_t hits;
+        uint64_t last;
+    } hot_seen[8192];   /* must cover one pass: large MoE layers touch many slices */
+    int            hot_seen_n;
+    /* pending cross-layer/tensor lookaheads, in request order */
+    struct {
+        uint64_t off;
+        size_t   n;
+    } wq[8];
+    int            wq_n;
     /* The page cache state of the file at the moment it was opened, before any
      * read of this run: how much of it the kernel already held. A warm file
      * reads at memory speed and a cold one at disk speed, so a streamed bench
@@ -192,6 +225,16 @@ extern int mh_ws_no_resident;
  * gives it. Exposed so a test can check the boundary without a huge file. */
 int  ws_resident_fits(size_t file_bytes, size_t spare_bytes);
 
+/* Plan selective residency for a model that does not fit whole. Called before
+ * the first token (fwd_batch calls it): small hot tensors (output/token
+ * embedding, attention/conv, shared experts and router) go into a resident
+ * arena, and a share of the plan is kept for hot routed-expert slices that the
+ * matvec path pins on repeated use. No-op when the file is already held whole,
+ * mh_ws_no_resident is set, or no layout is known. */
+void ws_plan_model(mh_ws *ws, const mh_gguf *g);
+/* 1 when the store holds selective resident segments (still streams the rest) */
+int  ws_partial_resident(const mh_ws *ws);
+
 int  ws_open(mh_ws *ws, const char *path, size_t chunk, int direct, size_t cache_bytes);
 /* Same, and `routed` says the file is a mixture of experts. Such a model reads a
  * part of its file per token, so a file that fits in memory goes through the
@@ -257,6 +300,8 @@ int ws_matvec_rows_batch(mh_ws *ws, const mh_backend *be, const mh_tensor *t,
 void ws_warm(mh_ws *ws, const mh_tensor *t);
 /* same, for a slice of rows: one expert inside a stacked tensor */
 void ws_warm_rows(mh_ws *ws, const mh_tensor *t, int row0);
+/* hot routed experts: mark one row slice as used; pins it on repeated use */
+void ws_hot_touch(mh_ws *ws, uint64_t off, size_t n);
 /* drop a lookahead that no matvec claimed (end of a pass) */
 void ws_warm_flush(mh_ws *ws);
 /* cache size to use when the user gives none: the memory plan decides, and the

@@ -36,6 +36,12 @@ typedef struct {
     int bat_dim;        /* widest per token vector, for the batched buffers */
     float rope_theta, eps, rope_scale;
     int rope_adj;       /* 1: adjacent pairs (2j, 2j+1), the llama file layout */
+    /* rope scaling metadata: 0 none, 1 linear, 2 yarn, 3 llama3, 4 dynamic */
+    int rope_type;
+    float rope_factor, rope_orig_ctx, rope_beta_fast, rope_beta_slow;
+    float rope_mscale, rope_attn_factor, rope_low_freq, rope_high_freq;
+    float attn_scale;      /* >0: 1/sqrt(query_pre_attn_scalar) */
+    float attn_softcap;    /* >0: tanh cap on attention scores */
     /* multimodal rope: sections of the head, one position stream each. All zero
      * means the plain rope of the backend. pos3 is the current slice of
      * positions, three per token, or NULL for one position per token. */
@@ -218,5 +224,18 @@ const float *fwd_logits_row(const mh_ctx *c, int i);
 void mh_rope_multi(float *q, float *k, int n_head, int n_head_kv, int head_dim,
                    const int pos[3], const int sect[4], int interleaved,
                    double scale, double theta);
+
+/* rope scaling configuration and application. type is 0 none, 1 linear,
+ * 2 yarn, 3 llama3, 4 dynamic. adjacent turns (2j, 2j+1) pairs instead of the
+ * half-split (j, j + head_dim/2) layout. */
+typedef struct {
+    int    type;
+    double factor, orig_ctx, beta_fast, beta_slow;
+    double mscale, attn_factor, low_freq, high_freq;
+} mh_rope_cfg;
+void mh_rope_scaled(float *q, float *k, int n_head, int n_head_kv, int head_dim,
+                    double pos, double theta, const mh_rope_cfg *cfg, int adjacent);
+/* Build the rope configuration of one model. */
+void mh_rope_cfg_from_model(const mh_model *m, mh_rope_cfg *cfg);
 
 #endif

@@ -5,76 +5,72 @@ Every number here was measured on this laptop with the binary built from `src/`
 different tables are not comparable unless the knobs match; compare rows inside
 one table.
 
-## Current state (14 December)
+## Current state (15 December)
 
-Every model was measured again on 14 December, 17:55, with `tools/models.sh`:
-one run each, one model at a time, 8 threads on cores 0-11, greedy, the same
-41-token prompt (38 for Kimi, 39 for the two LFM3 rows), 32 tokens of decode.
-Two prefill columns, because the two clocks answer different questions. The
-kernel clock is the prompt work alone, the figure to compare with llama.cpp and
-with the tables before today. The wall clock is the whole `-n 0` run, so it also
-holds the model open, the memory plan, the resident copy and the first read, and
-it is what a user waits for. A short prompt on a small model is mostly start-up:
-the 1.3B needs 0.39 s of kernel inside a 1.12 s run. The reference is llama.app
-1.1.1-dev on the same machine. Full table and limits: §9. What failed: §8 and
-Appendix A. The image towers have their own table in §9aj.
+Every model was measured again on 15 December, 15:51, with `tools/models.sh`:
+one run each, one model at a time, 8 threads on cores 0-11, greedy, 32 tokens of
+decode. The prompt is the same sentence (42 tokens for 1.3B and Devstral, 41 for
+Gemma 4 E2B, Qwen3VL-8B and Qwen2.5-14B, 40 for Kimi-VL A3B, 39 for the two LFM3
+rows). Raw rows: `bench/models-2026-12-15.tsv`. Two prefill columns, because the
+two clocks answer different questions. The kernel clock is the prompt work from
+a separate `-n 0` run; on a streamed file it also holds the disk read that
+overlaps the work. The wall clock is the whole `-n 0` run from `tools/models.sh`,
+so it also holds the model open, the memory plan, the resident copy and the
+first read, and it is what a user waits for. The llama.app reference in §9 is
+still the 13-14 December run; llama.cpp was not re-run today, so compare rows
+inside this table. Full table and limits: §9. What failed: §8 and Appendix A.
+The image towers have their own table in §9aj.
 
-| model | how held | prefill tok/s (kernel) | prefill tok/s (wall) | decode tok/s | ms/token | decode vs llama.cpp | what limits it |
+| model | how held | prefill tok/s (kernel) | prefill tok/s (wall) | decode tok/s | ms/token | RSS | what limits it |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1.3B | resident | 108 | 37.5 | 26.2 | 38 | 1.09x behind | kernel |
-| Gemma 4 E2B | resident | 54.7 | 39.0 | 8.9 | 112 | 1.39x | kernel |
-| Qwen3VL-8B | streamed | 9.2 | 5.7 | 0.76 | 1314 | 6.6x | disk. With `--mem 11000` the same file is resident: 22.3 kernel prefill, 3.24 decode (§9) |
-| Kimi-VL A3B | streamed, buffered, file warm | 12.9 | 5.4 | 7.2 | 138 | 1.5x | disk: 1.67 GiB per token. Cold disk gives 0.99 (§9) |
-| Qwen2.5-14B | streamed | 4.9 | 5.1 | 0.33 | 3055 | 8.2x | disk, 8.37 GiB per token |
-| Devstral-24B | streamed | 1.9 | 2.1 | 0.20 | 4924 | llama.cpp cannot load it | disk, 13.35 GiB per token |
-| LFM3-Omni 2B Q8_0 | resident | 33.3 | 41.5 | 14.6 | 69 | no llama.cpp run | kernel |
-| LFM3-Omni 2B F16 | resident | 18.0 | 21.5 | 5.6 | 180 | no llama.cpp run | kernel |
+| 1.3B | resident | 114 | 39.6 | 26.5 | 38 | 2.0 GiB | kernel |
+| Gemma 4 E2B | resident | 55.4 | 39.0 | 12.8 | 78 | 3.5 GiB | kernel |
+| Qwen3VL-8B | streamed, partial resident | 9.7 | 8.1 | 2.6 | 386 | 4.9 GiB | disk; selected tensors stay in RAM |
+| Kimi-VL A3B | streamed, partial resident, direct cold | 14.4 | 9.0 | 3.0 | 333 | 3.0 GiB | disk; cold page cache |
+| Qwen2.5-14B | streamed, partial resident | 5.3 | 5.2 | 0.41 | 2415 | 6.2 GiB | disk; selected tensors stay in RAM |
+| Devstral-24B | streamed, partial resident | 1.9 | 2.2 | 0.23 | 4260 | 6.6 GiB | disk; selected tensors stay in RAM |
+| LFM3-Omni 2B Q8_0 | resident | 37.5 | 41.5 | 15.5 | 65 | 2.0 GiB | kernel |
+| LFM3-Omni 2B F16 | resident | 16.4 | 21.3 | 5.4 | 184 | 3.5 GiB | kernel |
 
-No row went back. The 1.3B prefill was 105 tok/s on the kernel clock on 13
-December and reads 108 today; the 37.5 in the wall column is the same run seen
-with its start-up, not a slower kernel. The kernel column and the decode column
-come from two runs of the same prompt, one for each clock.
+What moved since 14 December:
+
+* **The three streamed dense files now keep selected resident tensors.** RSS
+  rises from 1961 to 4977 MiB on the 8B, 2002 to 6365 MiB on the 14B and 2216
+  to 6731 MiB on the 24B. Decode goes from 0.76 to 2.59 tok/s on the 8B (3.4x),
+  0.33 to 0.41 on the 14B (+24%) and 0.20 to 0.23 on the 24B (+15%). The wall
+  prefill also pays to fill those tensors at start-up: 5.7 to 8.1 tok/s on the
+  8B, 5.1 to 5.2 on the 14B, 2.1 to 2.2 on the 24B. The kernel prefill stays
+  close: 9.2 to 9.7, 4.9 to 5.3, and 1.9 to 1.9 tok/s.
+* **Gemma 4 E2B decode rose from 8.9 to 12.8 tok/s** (+43%) and its time per
+  token fell from 112 to 78 ms, while prefill stayed level at 55.4 kernel and
+  39.0 wall tok/s. The 1.3B moved slightly up to 26.5 decode, 114 kernel and 39.6
+  wall prefill tok/s (26.2, 108 and 37.5 on 14 December). The LFM3 files stayed
+  close: Q8_0 15.5 decode and 41.5 wall prefill, F16 5.4 decode and 21.3 wall
+  prefill.
+* **Kimi is a cold direct read this time, not a warm buffered one.** Its file did
+  not stay in the page cache after the earlier models in the run, so the TSV row
+  records `direct` and `cold`; decode is 3.0 tok/s at 333 ms per token against
+  7.2 tok/s on the warm buffered run on 14 December. Kernel prefill rose from
+  12.9 to 14.4 tok/s. Partial resident tensors give 3.0 tok/s even on this cold
+  direct read, but the page cache still decides much of this row: the warm
+  buffered run on 14 December reached 7.2 tok/s.
+* **The 8B now reaches 2.6 tok/s with the default plan** instead of 0.76. The
+  file still streams; §9's `--mem 11000` resident run (3.24 decode, 22.3 kernel
+  prefill) is an older measurement and is not a row in this table. The default
+  plan keeps 4.9 GiB of RSS and leaves the rest of the file on disk.
 
 How to read this table:
 
-* **Both LFM3 files are resident.** The F16 one was 3306 MiB resident with the
-  rest streaming on 13 December; today its run line reports it resident and
-  prefill goes from 13.8 to 21.5 tok/s.
-* **Gemma 4 E2B prefill doubled**, 30.4 to 54.7 tok/s on the kernel clock and
-  18.7 to 39.0 on the wall clock, from the per-layer input fix in §9ae.
-* **The Kimi row moved with the page cache, not with the engine.** Its 9.82 GiB
-  file was in memory for this run, so decode reads at RAM speed and reaches 7.2
-  tok/s; the same work on a cold disk is 0.99 tok/s, and the rate swings between
-  0.60 and 1.14 across days when the file does not fit. The prefill of 5.4 and the
-  138 ms per token are the two figures to compare with another day.
-* **The 8B row lost its flag.** `tools/models.sh` does not pass `--mem 11000`, so
-  the file streams and the row is 5.7 / 0.76. The resident numbers from §9 are
-  kept in the last column for that reason.
-* **The streamed rows all read their whole file per token**, and the kernel clock
-  on them holds the read: the 14B showed 46.0 s of kernel for 32 tokens in a cold
-  run of the same prompt.
-
-Two things this table says that are easy to miss:
-
-* **The 8B is four times faster when its file is resident.** `--mem 11000` makes
-the file resident. With the default plan the same file streams: same prompt, 32
-tokens, 8 threads, 0.71 tok/s against 3.24 resident (13 December, median of
-three; 0.76 in the 14 December run above). The file is 4.68 GiB, so a streamed
-run reads it from disk as it goes, and holds 1871 MiB of RSS.
-* **The streamed rows are disk bound, not kernel bound.** Kimi reads 26.6 GiB for
-  16 tokens, 1.67 GiB per token, and spends 18.3 to 21.8 s in io against 7.6 to
-  9.4 s in the kernel. The file is 9.82 GiB, and 6 GiB of the 15.3 GiB is in use
-  by other work, so it does not stay in the page cache: after reading it once with
-  `cat`, a second read of the same file still runs at 1.7 GB/s (14 December). The
-  plan picks the read path at open (§6): a routed model whose file fits the free
-  room with a 3 GiB margin keeps the page cache, and everything else uses
-  O_DIRECT. Under memory pressure Kimi went to O_DIRECT and gave 0.68 tok/s on a
-  16-token run (0.69 with `--direct`), and 0.81 with `--buffered` once the file had
-  been read. On 14 December the plan chose buffered and the same 32-token work
-  gave 0.99, which the TSV row records as `read_path buffered`. The cache is worth
-  19%, not the gap. Forcing the int8 kernel moved 0.71 to 0.76. A quiet disk gives
-  0.99 to 1.14 tok/s for the same work, so the gap moves between 11x and 19x with
-  the read, not with the kernel.
+* The kernel column is the prompt compute clock, useful for kernel changes. The
+  wall column includes start-up, so a short prompt on a small model is mostly
+  start-up: the 1.3B needs 0.37 s of kernel inside a 1.06 s run.
+* The streamed rows still read the part of the file that is not resident on
+  every token, and their kernel clock includes the read that overlaps the
+  compute. For Kimi the 15 December run had 4.09 s of disk io, 2.78 s of kernel
+  and 1.44 s of disk wait inside a 4.41 s `-n 0` run.
+* The two LFM3 files are fully resident; their rates are kernel-bound. The F16
+  row keeps 3.5 GiB of RSS, all 39 prompt tokens are handled from memory, and
+  prefill is 21.3 tok/s on the wall clock.
 
 ## 1. Setup
 

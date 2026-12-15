@@ -150,6 +150,108 @@ void mh_ref_dequant(float *dst, const void *src, int n, int type)
         }
         break;
     }
+    case MH_T_Q2_K: {
+        const mh_block_q2_k *b = (const mh_block_q2_k *)src;
+        for (int i = 0; i < n / MH_QK_K; i++) {
+            double d = (double)mh_f16_to_f32(b[i].d);
+            double dm = (double)mh_f16_to_f32(b[i].dmin);
+            float *y = dst + (size_t)i * MH_QK_K;
+            int is = 0;
+            for (int nh = 0; nh < 2; nh++) {
+                const uint8_t *q = b[i].qs + nh * 32;
+                int shift = 0;
+                for (int j = 0; j < 4; j++) {
+                    uint8_t sc = b[i].scales[is++];
+                    double dl = d * (double)(sc & 15), ml = dm * (double)(sc >> 4);
+                    for (int l = 0; l < 16; l++)
+                        *y++ = (float)(dl * (double)((q[l] >> shift) & 3) - ml);
+                    sc = b[i].scales[is++];
+                    dl = d * (double)(sc & 15); ml = dm * (double)(sc >> 4);
+                    for (int l = 0; l < 16; l++)
+                        *y++ = (float)(dl * (double)((q[l + 16] >> shift) & 3) - ml);
+                    shift += 2;
+                }
+            }
+        }
+        break;
+    }
+    case MH_T_Q3_K: {
+        const mh_block_q3_k *b = (const mh_block_q3_k *)src;
+        for (int i = 0; i < n / MH_QK_K; i++) {
+            uint32_t aux[4] = { 0, 0, 0, 0 };
+            memcpy(aux, b[i].scales, 12);
+            const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+            const uint32_t tmp = aux[2];
+            aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+            aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+            aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+            aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+            int8_t sc8[16];
+            memcpy(sc8, aux, 16);
+            double d = (double)mh_f16_to_f32(b[i].d);
+            float *y = dst + (size_t)i * MH_QK_K;
+            uint8_t m = 1;
+            int is = 0;
+            for (int nh = 0; nh < 2; nh++) {
+                const uint8_t *q = b[i].qs + nh * 32;
+                int shift = 0;
+                for (int j = 0; j < 4; j++) {
+                    double dl = d * (double)(sc8[is++] - 32);
+                    for (int l = 0; l < 16; l++) {
+                        int v = (int)((q[l] >> shift) & 3) -
+                                ((b[i].hmask[l] & m) ? 0 : 4);
+                        *y++ = (float)(dl * (double)v);
+                    }
+                    dl = d * (double)(sc8[is++] - 32);
+                    for (int l = 0; l < 16; l++) {
+                        int v = (int)((q[l + 16] >> shift) & 3) -
+                                ((b[i].hmask[l + 16] & m) ? 0 : 4);
+                        *y++ = (float)(dl * (double)v);
+                    }
+                    shift += 2;
+                    m <<= 1;
+                }
+            }
+        }
+        break;
+    }
+    case MH_T_Q5_K: {
+        const mh_block_q5_k *b = (const mh_block_q5_k *)src;
+        for (int i = 0; i < n / MH_QK_K; i++) {
+            double d = (double)mh_f16_to_f32(b[i].d);
+            double dm = (double)mh_f16_to_f32(b[i].dmin);
+            const uint8_t *ql = b[i].qs;
+            const uint8_t *qh = b[i].qh;
+            float *y = dst + (size_t)i * MH_QK_K;
+            int is = 0;
+            uint8_t u1 = 1, u2 = 2;
+            for (int j = 0; j < 4; j++) {
+                int sc, mn;
+                if (is < 4) { sc = b[i].scales[is] & 63; mn = b[i].scales[is + 4] & 63; }
+                else {
+                    sc = (b[i].scales[is + 4] & 0x0F) | ((b[i].scales[is - 4] >> 6) << 4);
+                    mn = (b[i].scales[is + 4] >> 4) | ((b[i].scales[is] >> 6) << 4);
+                }
+                double d1 = d * (double)sc, m1 = dm * (double)mn;
+                int is1 = is + 1;
+                if (is1 < 4) { sc = b[i].scales[is1] & 63; mn = b[i].scales[is1 + 4] & 63; }
+                else {
+                    sc = (b[i].scales[is1 + 4] & 0x0F) | ((b[i].scales[is1 - 4] >> 6) << 4);
+                    mn = (b[i].scales[is1 + 4] >> 4) | ((b[i].scales[is1] >> 6) << 4);
+                }
+                double d2 = d * (double)sc, m2 = dm * (double)mn;
+                for (int l = 0; l < 32; l++)
+                    *y++ = (float)(d1 * (double)((ql[l] & 15) + ((qh[l] & u1) ? 16 : 0)) - m1);
+                for (int l = 0; l < 32; l++)
+                    *y++ = (float)(d2 * (double)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2);
+                ql += 32;
+                is += 2;
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        }
+        break;
+    }
     case MH_T_Q4_K: {
         const mh_block_q4_k *b = (const mh_block_q4_k *)src;
         for (int i = 0; i < n / MH_QK_K; i++) {
@@ -230,6 +332,23 @@ static size_t make_blocks(void *buf, int n, int type, uint32_t seed)
         case MH_T_Q8_0: {
             uint16_t h = mh_f32_to_f16(0.05f);
             memcpy(base, &h, 2);
+            break;
+        }
+        case MH_T_Q2_K: {
+            for (int k = 0; k < 16; k++) base[k] = (unsigned char)(((k * 23) % 12) + 1) | ((((k + 5) * 17) % 12 + 1) << 4);
+            { uint16_t d = mh_f32_to_f16(0.02f), dm = mh_f32_to_f16(0.01f);
+              memcpy(base + 80, &d, 2); memcpy(base + 82, &dm, 2); }
+            break;
+        }
+        case MH_T_Q3_K: {
+            for (int k = 0; k < 12; k++) base[96 + k] = (unsigned char)(((k * 37) % 60) + 2);
+            { uint16_t d = mh_f32_to_f16(0.02f); memcpy(base + 108, &d, 2); }
+            break;
+        }
+        case MH_T_Q5_K: {
+            for (int k = 0; k < 12; k++) base[4 + k] = (unsigned char)(((k * 37) % 63) + 1);
+            { uint16_t d = mh_f32_to_f16(0.02f), dm = mh_f32_to_f16(0.01f);
+              memcpy(base, &d, 2); memcpy(base + 2, &dm, 2); }
             break;
         }
         case MH_T_Q4_K: {
@@ -390,7 +509,7 @@ int mh_ref_check_backend(const mh_backend *b, int verbose, char *msg, size_t msg
         fill_random(x2, ni, &seed);
 
         const int types[] = { MH_T_F16, MH_T_BF16, MH_T_Q4_0, MH_T_Q5_0, MH_T_Q8_0,
-                              MH_T_Q4_K, MH_T_Q6_K };
+                              MH_T_Q2_K, MH_T_Q3_K, MH_T_Q4_K, MH_T_Q5_K, MH_T_Q6_K };
         for (int ti = 0; ti < MH_ARRAY_LEN(types); ti++) {
             int type = types[ti];
             size_t rb = mh_type_row_bytes(type, ni);
@@ -409,7 +528,8 @@ int mh_ref_check_backend(const mh_backend *b, int verbose, char *msg, size_t msg
             b->dequant(dec_got, blk, ni, type);
             double de = 0.0;
             for (int i = 0; i < ni; i++) de = MH_MAX(de, rel_err(dec_got[i], dec_ref[i]));
-            double dtol = (type == MH_T_Q4_K || type == MH_T_Q6_K || type == MH_T_Q5_0) ? 1e-6 : 0.0;
+            double dtol = (type == MH_T_Q2_K || type == MH_T_Q3_K || type == MH_T_Q4_K ||
+                           type == MH_T_Q5_K || type == MH_T_Q6_K || type == MH_T_Q5_0) ? 1e-6 : 0.0;
             if (de > dtol) {
                 failures++;
                 if (verbose) MH_ERR("%s dequant %s rel err %.3g", b->name, mh_type(type)->name, de);
@@ -423,7 +543,10 @@ int mh_ref_check_backend(const mh_backend *b, int verbose, char *msg, size_t msg
             case MH_T_Q4_0: mv = b->matvec_q4_0; break;
             case MH_T_Q5_0: mv = b->matvec_q5_0; break;
             case MH_T_Q8_0: mv = b->matvec_q8_0; break;
+            case MH_T_Q2_K: mv = b->matvec_q2_k; break;
+            case MH_T_Q3_K: mv = b->matvec_q3_k; break;
             case MH_T_Q4_K: mv = b->matvec_q4_k; break;
+            case MH_T_Q5_K: mv = b->matvec_q5_k; break;
             case MH_T_Q6_K: mv = b->matvec_q6_k; break;
             }
             if (!mv) { failures++; continue; }
@@ -449,7 +572,10 @@ int mh_ref_check_backend(const mh_backend *b, int verbose, char *msg, size_t msg
             case MH_T_Q4_0: mv2 = b->matvec_q4_0_2; break;
             case MH_T_Q5_0: mv2 = b->matvec_q5_0_2; break;
             case MH_T_Q8_0: mv2 = b->matvec_q8_0_2; break;
+            case MH_T_Q2_K: mv2 = b->matvec_q2_k_2; break;
+            case MH_T_Q3_K: mv2 = b->matvec_q3_k_2; break;
             case MH_T_Q4_K: mv2 = b->matvec_q4_k_2; break;
+            case MH_T_Q5_K: mv2 = b->matvec_q5_k_2; break;
             case MH_T_Q6_K: mv2 = b->matvec_q6_k_2; break;
             }
             if (mv2) {

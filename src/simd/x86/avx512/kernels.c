@@ -745,6 +745,110 @@ static MH_XVNNI void x_mv_q4_k_i8_batch(float *const *y, const void *W,
     mh_free(xq); mh_free(dx); mh_free(xs); mh_free(sfl); mh_free(mfl); mh_free(sc);
 }
 
+/* --- two, four and batched tokens, one weight block decode ---------------- */
+static void x2_mv_q4_k(float *y0, float *y1, const void *W,
+                       const float *x0, const float *x1, int n_out, int n_in)
+{
+    if (!mh_fused_ok(n_in, MH_QK_K) || (n_in / 32) > MH_FUSED_XS_MAX) {
+        mh_mv_zero(y0, n_out); mh_mv_zero(y1, n_out); return;
+    }
+    const int nb = n_in / MH_QK_K;
+    const mh_block_q4_k *w = (const mh_block_q4_k *)W;
+    float xs0[MH_FUSED_XS_MAX], xs1[MH_FUSED_XS_MAX];
+    mh_fused_xs(xs0, x0, n_in, 32);
+    mh_fused_xs(xs1, x1, n_in, 32);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (int r = 0; r < n_out; r++) {
+        const mh_block_q4_k *row = w + (size_t)r * (size_t)nb;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        float mins0 = 0.0f, mins1 = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const float *xp0 = x0 + (size_t)b * MH_QK_K;
+            const float *xp1 = x1 + (size_t)b * MH_QK_K;
+            const uint8_t *qs = row[b].qs;
+            float d = mh_f16_to_f32(row[b].d);
+            float dm = mh_f16_to_f32(row[b].dmin);
+            const float *xb0 = xs0 + (size_t)b * 8;
+            const float *xb1 = xs1 + (size_t)b * 8;
+            int is = 0;
+            for (int j = 0; j < 4; j++) {
+                uint8_t sc0, m0, sc1, m1;
+                mh_q4_k_scale_min(is + 0, row[b].scales, &sc0, &m0);
+                mh_q4_k_scale_min(is + 1, row[b].scales, &sc1, &m1);
+                __m128i qa = _mm_loadu_si128((const __m128i *)qs);
+                __m128i qb = _mm_loadu_si128((const __m128i *)(qs + 16));
+                __m128i loa = _mm_and_si128(qa, m0f), lob = _mm_and_si128(qb, m0f);
+                __m128i hia = _mm_and_si128(_mm_srli_epi16(qa, 4), m0f);
+                __m128i hib = _mm_and_si128(_mm_srli_epi16(qb, 4), m0f);
+                __m512 v0 = _mm512_set1_ps(d * (float)sc0);
+                __m512 v1 = _mm512_set1_ps(d * (float)sc1);
+                const int o = j * 64;
+                a0 = q16_fma(loa, xp0 + o, a0, v0);
+                a1 = q16_fma(loa, xp1 + o, a1, v0);
+                a0 = q16_fma(lob, xp0 + o + 16, a0, v0);
+                a1 = q16_fma(lob, xp1 + o + 16, a1, v0);
+                a0 = q16_fma(hia, xp0 + o + 32, a0, v1);
+                a1 = q16_fma(hia, xp1 + o + 32, a1, v1);
+                a0 = q16_fma(hib, xp0 + o + 48, a0, v1);
+                a1 = q16_fma(hib, xp1 + o + 48, a1, v1);
+                mins0 += (dm * (float)m0) * xb0[j * 2 + 0] + (dm * (float)m1) * xb0[j * 2 + 1];
+                mins1 += (dm * (float)m0) * xb1[j * 2 + 0] + (dm * (float)m1) * xb1[j * 2 + 1];
+                qs += 32;
+                is += 2;
+            }
+        }
+        y0[r] = _mm512_reduce_add_ps(a0) - mins0;
+        y1[r] = _mm512_reduce_add_ps(a1) - mins1;
+    }
+}
+
+#define X2_WRAP(NAME, FN)                                                     \
+static void NAME(float *y0, float *y1, const void *W,                         \
+                 const float *x0, const float *x1, int n_out, int n_in)       \
+{ FN(y0, W, x0, n_out, n_in); FN(y1, W, x1, n_out, n_in); }
+X2_WRAP(x2_mv_f16, x_mv_f16)
+X2_WRAP(x2_mv_bf16, x_mv_bf16)
+X2_WRAP(x2_mv_q4_0, x_mv_q4_0)
+X2_WRAP(x2_mv_q5_0, x_mv_q5_0)
+X2_WRAP(x2_mv_q8_0, x_mv_q8_0)
+X2_WRAP(x2_mv_q6_k, x_mv_q6_k)
+#undef X2_WRAP
+
+static void x4_mv_q4_k(float *y0, float *y1, float *y2, float *y3, const void *W,
+                       const float *x0, const float *x1, const float *x2,
+                       const float *x3, int n_out, int n_in)
+{
+    x2_mv_q4_k(y0, y1, W, x0, x1, n_out, n_in);
+    x2_mv_q4_k(y2, y3, W, x2, x3, n_out, n_in);
+}
+
+static void xb_mv_q4_k8(float *const *y, const void *W, const float *const *x,
+                        int n_tok, int n_out, int n_in)
+{
+    int t = 0;
+    for (; t + 1 < n_tok; t += 2)
+        x2_mv_q4_k(y[t], y[t + 1], W, x[t], x[t + 1], n_out, n_in);
+    if (t < n_tok) x_mv_q4_k(y[t], W, x[t], n_out, n_in);
+}
+static void xb_mv_q4_k3(float *const *y, const void *W, const float *const *x,
+                        int n_tok, int n_out, int n_in)
+{
+    xb_mv_q4_k8(y, W, x, n_tok, n_out, n_in);
+}
+static void xb_mv_q6_k(float *const *y, const void *W, const float *const *x,
+                       int n_tok, int n_out, int n_in)
+{
+    int t = 0;
+    for (; t + 1 < n_tok; t += 2)
+        x2_mv_q6_k(y[t], y[t + 1], W, x[t], x[t + 1], n_out, n_in);
+    if (t < n_tok) x_mv_q6_k(y[t], W, x[t], n_out, n_in);
+}
+static void xb_mv_q6_k3(float *const *y, const void *W, const float *const *x,
+                        int n_tok, int n_out, int n_in)
+{
+    xb_mv_q6_k(y, W, x, n_tok, n_out, n_in);
+}
+
 const mh_backend mh_be_avx512 = {
     .name = "avx512",
     .req = "avx512f+bw+dq",
@@ -760,7 +864,10 @@ const mh_backend mh_be_avx512 = {
     .matvec_q4_0 = x_mv_q4_0,
     .matvec_q5_0 = x_mv_q5_0,
     .matvec_q8_0 = x_mv_q8_0,
+    .matvec_q2_k = mh_mv_q2_k_fused,
+    .matvec_q3_k = mh_mv_q3_k_fused,
     .matvec_q4_k = x_mv_q4_k,
+    .matvec_q5_k = mh_mv_q5_k_fused,
     /* int8 activations: 512-bit quantisation, 256-bit dots. The kernels check
      * the cpu themselves, so a machine without AVX512-VNNI gets zeros here
      * only if the dispatch is wrong; the caller asks the same question. */
@@ -771,5 +878,20 @@ const mh_backend mh_be_avx512 = {
     .matvec_q4_k_i8_batch = x_mv_q4_k_i8_batch,
     .i8_ok = mh_x512_entry_ok,
     .matvec_q6_k = x_mv_q6_k,
+    .matvec_f16_2 = x2_mv_f16,
+    .matvec_bf16_2 = x2_mv_bf16,
+    .matvec_q4_0_2 = x2_mv_q4_0,
+    .matvec_q5_0_2 = x2_mv_q5_0,
+    .matvec_q8_0_2 = x2_mv_q8_0,
+    .matvec_q4_k_2 = x2_mv_q4_k,
+    .matvec_q6_k_2 = x2_mv_q6_k,
+    .matvec_q2_k_2 = mh_mv_q2_k_2,
+    .matvec_q3_k_2 = mh_mv_q3_k_2,
+    .matvec_q5_k_2 = mh_mv_q5_k_2,
+    .matvec_q4_k_4 = x4_mv_q4_k,
+    .matvec_q4_k_batch = xb_mv_q4_k8,
+    .matvec_q6_k_batch = xb_mv_q6_k,
+    .matvec_q6_k_batch3 = xb_mv_q6_k3,
+    .matvec_q4_k_batch3 = xb_mv_q4_k3,
     .dequant = x_dequant,
 };

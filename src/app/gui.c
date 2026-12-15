@@ -1060,7 +1060,7 @@ static void on_status(void *ud, const char *what)
 static void *chat_thread(void *arg)
 {
     chat_job *j = arg;
-    mh_gen_cb cb = { on_tok, on_status, NULL };
+    mh_gen_cb cb = { on_tok, on_status, NULL, on_tok };
     mh_stats st;
     char err[512] = { 0 };
     size_t cap = (size_t)j->max_tokens * 8 + 4096;

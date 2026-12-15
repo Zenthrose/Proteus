@@ -7,6 +7,8 @@
 #include "app/guicheck.h"
 #include "app/gui.h"
 #include "app/memory.h"
+#include "app/quantize.h"
+#include "app/server.h"
 #include "app/selftest.h"
 #include "app/toolcheck.h"
 #include "app/visioncheck.h"
@@ -17,6 +19,7 @@
 #include "image/image.h"
 #include "math/math.h"
 #include "model/gguf.h"
+#include "model/grammar.h"
 #include "model/sampler.h"
 #include "model/tokenizer.h"
 #include "model/weightstore.h"
@@ -54,6 +57,15 @@ typedef struct {
     float temp, top_p, rep_pen;
     int top_k;
     uint32_t seed;
+    float min_p, presence_penalty, frequency_penalty, typical_p;
+    const char *stop[MH_SESSION_MAX_STOPS];
+    int n_stops;
+    char *grammar_text, *schema_text;
+    int bias_ids[MH_SESSION_MAX_BIAS];
+    float bias_values[MH_SESSION_MAX_BIAS];
+    int n_bias;
+    const char *quantize_type, *out_path;
+    int serve, serve_port;
     float rope_scale;         /* --rope-scale: override the file's linear scale */
     const char *logits_dump;  /* --logits-dump: first token's logits, for a check */
     const char *logits_step;  /* --logits-dump-step: logits after one decode step */
@@ -146,7 +158,16 @@ static void usage(void)
         "                      about 1e-3 relative error, so not the 2e-5 rule\n"
         "  --no-int8-prep      quantize the int8 activations inside every worker (for A/B)\n"
         "  --int8-check        error of the int8 kernel vs the double reference, and its speed\n"
-        "  --temp <f> --top-p <f> --top-k <n> --repeat <f> --seed <n>\n",
+        "  --temp <f> --top-p <f> --top-k <n> --repeat <f> --seed <n>\n"
+        "  --min-p <f> --presence-penalty <f> --frequency-penalty <f> --typical <f>\n"
+        "  --stop <text>       stop the reply at this text (repeat up to 8 times)\n"
+        "  --grammar <file>    constrain the reply with GBNF grammar text\n"
+        "  --json-schema <file> constrain the reply with a JSON schema\n"
+        "  --logit-bias <id>=<v>,...  add a bias to chosen token logits\n"
+        "  --quantize <type>   rewrite -m to --out in f32/f16/bf16/q4_0/q8_0/"
+        "q4_k/q5_k/q3_k/q2_k\n"
+        "  --out <file>        output file for --quantize\n"
+        "  --serve <port>      run the local HTTP API on 127.0.0.1:<port>\n",
         mh_image_formats());
 }
 
@@ -155,6 +176,42 @@ static const char *piece_text(mh_tokenizer *tok, int id)
     static char buf[512];
     tok_text(tok, id, buf, sizeof buf);
     return buf;
+}
+
+static char *read_text_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n < 0 || n > (16 << 20)) { fclose(f); return NULL; }
+    rewind(f);
+    char *s = malloc((size_t)n + 1);
+    if (!s) { fclose(f); return NULL; }
+    size_t got = fread(s, 1, (size_t)n, f);
+    fclose(f);
+    s[got] = 0;
+    return s;
+}
+
+static int cli_tok_text(void *ud, int id, char *buf, size_t cap)
+{
+    return (int)tok_text((const mh_tokenizer *)ud, id, buf, cap);
+}
+
+static size_t cli_stop_hold(const char *text, size_t len, const char *const *stops, int n)
+{
+    size_t hold = 0;
+    for (int i = 0; i < n; i++) {
+        const char *st = stops[i];
+        if (!st || !*st) continue;
+        const size_t sl = strlen(st);
+        if (sl <= 1) continue;
+        const size_t lim = sl - 1 < len ? sl - 1 : len;
+        for (size_t k = lim; k > hold; k--)
+            if (memcmp(text + len - k, st, k) == 0) { hold = k; break; }
+    }
+    return hold;
 }
 
 /* every file is read the same way: say what it holds, then say whether the
@@ -240,7 +297,10 @@ static int run_inspect(const char *path)
         mh_tokenizer *tk = tok_init(&g);
         printf("  chat:   template %s (from the arch and the vocabulary)\n",
                session_tpl_name(g.arch, tk));
+        if (tk) printf("  tokpre: %s\n", tok_pre_name(tk));
         if (tk) tok_free(tk);
+        printf("  chat template in file: %s\n",
+               g.chat_template && *g.chat_template ? "yes" : "no");
     }
     gguf_free(&g);
 
@@ -304,6 +364,7 @@ static int run_infer(const opts_t *o)
         mh_model_free(&m);
         return 1;
     }
+    ws_plan_model(&ws, &m.g);
 
     mh_mem_plan_report();   /* one line: the total and the three shares */
     /* the per-op kernel timer costs a clock read per matvec; MH_OP=1 turns it
@@ -379,13 +440,38 @@ static int run_infer(const opts_t *o)
     if (o->top_p >= 0.0f) s.top_p = o->top_p;
     if (o->top_k >= 0) s.top_k = o->top_k;
     if (o->rep_pen > 0.0f) s.repeat_penalty = o->rep_pen;
+    s.min_p = o->min_p;
+    s.presence_penalty = o->presence_penalty;
+    s.frequency_penalty = o->frequency_penalty;
+    s.typical_p = o->typical_p;
     if (o->greedy) {
         s.temp = 0.0f;
+        s.min_p = 0.0f;
+        s.presence_penalty = 0.0f;
+        s.frequency_penalty = 0.0f;
+        s.typical_p = 0.0f;
         /* greedy takes the top token of the model's own distribution. A repeat
          * penalty lowers tokens it has just used, so it turns the same step into
          * a different answer (llamacmp: a 0.81 against 0.17 choice flipped).
          * --repeat still sets it when the caller wants that. */
         if (o->rep_pen <= 0.0f) s.repeat_penalty = 1.0f;
+    }
+    mh_grammar *gram = NULL;
+    {
+        char gerr[256] = { 0 };
+        if (o->grammar_text) gram = mh_grammar_parse_gbnf(o->grammar_text, NULL, gerr, sizeof gerr);
+        else if (o->schema_text) gram = mh_grammar_from_json_schema(o->schema_text, gerr, sizeof gerr);
+        if ((o->grammar_text || o->schema_text) &&
+            (!gram || mh_grammar_attach_tokens(gram, m.n_vocab, cli_tok_text, tok,
+                                               gerr, sizeof gerr) != 0)) {
+            MH_ERR("%s", gerr[0] ? gerr : "cannot build the grammar");
+            if (gram) mh_grammar_free(gram);
+            fwd_free(&c);
+            ws_close(&ws);
+            tok_free(tok);
+            mh_model_free(&m);
+            return 1;
+        }
     }
 
     /* does the int8 kernel will run for this model, from the same rules the
@@ -508,16 +594,52 @@ static int run_infer(const opts_t *o)
 
         int recent[64];
         int n_recent = 0;
+        char *outbuf = NULL;
+        size_t outlen = 0, outcap = 0, emitted = 0;
+        int stopped_by_str = 0;
+        if (gram) mh_grammar_reset(gram);
         for (int i = 0; i < o->n_predict && pos < c.n_ctx; i++) {
+            if (o->n_bias) sampler_apply_logit_bias(logits, m.n_vocab,
+                                                   o->bias_ids, o->bias_values, o->n_bias);
+            if (gram && mh_grammar_filter(gram, logits, m.n_vocab, tok_eos(tok), 1) <= 0) {
+                MH_ERR("the grammar allows no next token");
+                break;
+            }
             int id = sampler_pick(&s, logits, m.n_vocab, recent, n_recent);
             if (id == tok_eos(tok)) break;
+            if (gram && mh_grammar_advance_token(gram, id) != 0) break;
             /* a control token marks a turn boundary, so it is not reply text.
              * The model still receives it; only the display skips it. */
             const int ctl = m.g.tok_types && m.g.tok_types[id] == 3;
-            const char *t = piece_text(tok, id);
             if (!ctl) {
-                fputs(t, stdout);
-                fflush(stdout);
+                const char *t = piece_text(tok, id);
+                if (!o->n_stops) {
+                    fputs(t, stdout);
+                    fflush(stdout);
+                } else if (*t) {
+                    size_t tn = strlen(t);
+                    if (outlen + tn + 1 > outcap) {
+                        size_t ncap = outcap ? outcap : 4096;
+                        while (ncap < outlen + tn + 1) ncap *= 2;
+                        char *np = realloc(outbuf, ncap);
+                        if (!np) break;
+                        outbuf = np; outcap = ncap;
+                    }
+                    memcpy(outbuf + outlen, t, tn);
+                    outlen += tn;
+                    outbuf[outlen] = 0;
+                    size_t stop_off = 0;
+                    int hit = sampler_find_stop(outbuf, outlen,
+                            (const char *const *)o->stop, o->n_stops, &stop_off) >= 0;
+                    size_t safe = hit ? stop_off
+                                      : outlen - cli_stop_hold(outbuf, outlen, o->stop, o->n_stops);
+                    if (safe > emitted) {
+                        fwrite(outbuf + emitted, 1, safe - emitted, stdout);
+                        fflush(stdout);
+                        emitted = safe;
+                    }
+                    if (hit) { stopped_by_str = 1; break; }
+                }
             }
             generated_total++;
             if (n_recent < 64) recent[n_recent++] = id;
@@ -535,6 +657,11 @@ static int run_infer(const opts_t *o)
                 }
             }
         }
+        if (!stopped_by_str && outbuf && outlen > emitted) {
+            fwrite(outbuf + emitted, 1, outlen - emitted, stdout);
+            fflush(stdout);
+        }
+        free(outbuf);
         printf("\n");
         fflush(stdout);
         if (!o->chat) break;
@@ -582,6 +709,7 @@ done:;
     }
 
     free(history);
+    if (gram) mh_grammar_free(gram);
     fwd_free(&c);
     ws_close(&ws);
     tok_free(tok);
@@ -593,6 +721,7 @@ done:;
 /* --- one turn with an image, through the session (same template as the GUI) -- */
 
 static void cli_text(void *ud, const char *t);
+static void cli_reason(void *ud, const char *t);
 
 /* Every option that changes what one turn computes, in one place: the chat, the
  * image path and the agent used to open a session with the defaults only, so
@@ -610,6 +739,17 @@ static void session_opts_from(const opts_t *o, mh_session_opts *so)
     so->top_k = o->top_k;
     so->repeat_penalty = o->rep_pen;
     so->seed = o->seed;
+    so->min_p = o->min_p;
+    so->presence_penalty = o->presence_penalty;
+    so->frequency_penalty = o->frequency_penalty;
+    so->typical_p = o->typical_p;
+    so->n_stops = o->n_stops;
+    for (int i = 0; i < o->n_stops; i++) so->stop[i] = o->stop[i];
+    so->grammar = o->grammar_text;
+    so->json_schema = o->schema_text;
+    so->bias_ids = o->bias_ids;
+    so->bias_values = o->bias_values;
+    so->n_bias = o->n_bias;
 }
 
 /* Parse comma-separated paths into a media list. Each entry may end in
@@ -771,7 +911,7 @@ static int run_chat_cli(opts_t *o)
         n++;
 
         session_render(s, NULL, msgs, n, prompt, pcap);
-        mh_gen_cb cb = { cli_text, NULL, NULL };
+        mh_gen_cb cb = { cli_text, NULL, NULL, cli_reason };
         mh_stats st;
         const double t0 = mh_now();
         int arc = session_ask_media(s, prompt, ml.n ? &ml : NULL, o->n_predict,
@@ -869,7 +1009,7 @@ static int run_image_cli(opts_t *o)
     mh_msg m[1] = { { "user", user } };
     session_render(s, NULL, m, 1, prompt, pcap);
 
-    mh_gen_cb cb = { cli_text, NULL, NULL };
+    mh_gen_cb cb = { cli_text, NULL, NULL, cli_reason };
     mh_stats st;
     const double t0 = mh_now();
     int rc = session_ask_media(s, prompt, ml.n ? &ml : NULL, o->n_predict,
@@ -933,6 +1073,14 @@ static void cli_text(void *ud, const char *t)
     /* a terminal needs every token at once; a pipe or a redirect does not, and
      * the flush there is one write per token during a measured run */
     if (isatty(STDOUT_FILENO)) fflush(stdout);
+}
+
+/* Think blocks stay visible on stderr so stdout holds the answer alone. */
+static void cli_reason(void *ud, const char *t)
+{
+    (void)ud;
+    fputs(t, stderr);
+    if (isatty(STDERR_FILENO)) fflush(stderr);
 }
 
 static void cli_step(void *ud, int n, int max)
@@ -1046,6 +1194,11 @@ int main(int argc, char **argv)
     o.top_k = -1;
     o.rep_pen = -1.0f;
     o.seed = 1234;
+    o.min_p = 0.0f;
+    o.presence_penalty = 0.0f;
+    o.frequency_penalty = 0.0f;
+    o.typical_p = 0.0f;
+    o.serve_port = 8080;
     o.max_pixels = 589824;   /* 768 x 768: enough for the tower, a few seconds */
 
     int mode = 0;
@@ -1160,6 +1313,47 @@ int main(int argc, char **argv)
             if (v < 256) { MH_ERR("--mem needs at least 256 MiB"); return 2; }
             mh_mem_plan_set_total((size_t)v << 20);
         }
+        else if (strcmp(a, "--serve") == 0 && i + 1 < argc) {
+            o.serve = 1;
+            o.serve_port = atoi(argv[++i]);
+            if (o.serve_port <= 0 || o.serve_port > 65535) { MH_ERR("--serve needs a port 1..65535"); return 2; }
+        }
+        else if (strcmp(a, "--quantize") == 0 && i + 1 < argc) o.quantize_type = argv[++i];
+        else if (strcmp(a, "--out") == 0 && i + 1 < argc) o.out_path = argv[++i];
+        else if (strcmp(a, "--min-p") == 0 && i + 1 < argc) o.min_p = (float)atof(argv[++i]);
+        else if (strcmp(a, "--presence-penalty") == 0 && i + 1 < argc) o.presence_penalty = (float)atof(argv[++i]);
+        else if (strcmp(a, "--frequency-penalty") == 0 && i + 1 < argc) o.frequency_penalty = (float)atof(argv[++i]);
+        else if (strcmp(a, "--typical") == 0 && i + 1 < argc) o.typical_p = (float)atof(argv[++i]);
+        else if (strcmp(a, "--stop") == 0 && i + 1 < argc) {
+            if (o.n_stops >= MH_SESSION_MAX_STOPS) { MH_ERR("at most %d --stop strings", MH_SESSION_MAX_STOPS); return 2; }
+            o.stop[o.n_stops++] = argv[++i];
+        }
+        else if (strcmp(a, "--grammar") == 0 && i + 1 < argc) {
+            o.grammar_text = read_text_file(argv[++i]);
+            if (!o.grammar_text) { MH_ERR("cannot read the grammar file %s", argv[i]); return 2; }
+        }
+        else if (strcmp(a, "--json-schema") == 0 && i + 1 < argc) {
+            o.schema_text = read_text_file(argv[++i]);
+            if (!o.schema_text) { MH_ERR("cannot read the schema file %s", argv[i]); return 2; }
+        }
+        else if (strcmp(a, "--logit-bias") == 0 && i + 1 < argc) {
+            const char *p = argv[++i];
+            while (*p && o.n_bias < MH_SESSION_MAX_BIAS) {
+                char *end = NULL;
+                long id = strtol(p, &end, 10);
+                if (end == p || (*end != '=' && *end != ':')) { MH_ERR("--logit-bias wants id=value pairs"); return 2; }
+                p = end + 1;
+                char *v_end = NULL;
+                float val = strtof(p, &v_end);
+                if (v_end == p) { MH_ERR("--logit-bias value is not a number"); return 2; }
+                o.bias_ids[o.n_bias] = (int)id;
+                o.bias_values[o.n_bias] = val;
+                o.n_bias++;
+                if (*v_end == ',') p = v_end + 1;
+                else if (*v_end) { MH_ERR("--logit-bias wants comma-separated pairs"); return 2; }
+                else break;
+            }
+        }
         else if (strcmp(a, "--temp") == 0 && i + 1 < argc) o.temp = (float)atof(argv[++i]);
         else if (strcmp(a, "--top-p") == 0 && i + 1 < argc) o.top_p = (float)atof(argv[++i]);
         else if (strcmp(a, "--top-k") == 0 && i + 1 < argc) o.top_k = atoi(argv[++i]);
@@ -1272,6 +1466,27 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    if (o.quantize_type) {
+        if (!o.model || !o.out_path) { MH_ERR("--quantize needs -m <src.gguf> and --out <dst.gguf>"); return 2; }
+        char err[512] = { 0 };
+        if (mh_quantize_file(o.model, o.out_path, o.quantize_type, err, sizeof err) != 0) {
+            MH_ERR("%s", err[0] ? err : "quantize failed");
+            return 1;
+        }
+        printf("wrote %s as %s\n", o.out_path, o.quantize_type);
+        return 0;
+    }
+    if (o.serve) {
+        if (!o.model) { MH_ERR("--serve needs -m <file.gguf>"); return 2; }
+        mh_session_opts so;
+        session_opts_from(&o, &so);
+        char err[512] = { 0 };
+        if (server_run(o.model, o.serve_port, &so, err, sizeof err) != 0) {
+            MH_ERR("%s", err[0] ? err : "server failed");
+            return 1;
+        }
+        return 0;
+    }
     if (!o.model) { usage(); return 2; }
     /* --chat reads its own lines, so it keeps the turn loop even with media */
     if (o.speech) return run_speech_cli(&o);

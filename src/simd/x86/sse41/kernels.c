@@ -44,7 +44,10 @@ const mh_backend mh_be_sse41 = {
     .matvec_q4_0 = mh_sse_mv_q4_0,
     .matvec_q5_0 = mh_sse_mv_q5_0,
     .matvec_q8_0 = mh_sse_mv_q8_0,
+    .matvec_q2_k = mh_mv_q2_k_fused,
+    .matvec_q3_k = mh_mv_q3_k_fused,
     .matvec_q4_k = mh_sse_mv_q4_k,
+    .matvec_q5_k = mh_mv_q5_k_fused,
     /* int8 activations: pmaddubsw pairs a code with an activation, so one
      * instruction pair covers 16 weights instead of two converts and two
      * multiplies. Reached through g_int8_act. */
@@ -62,5 +65,8 @@ const mh_backend mh_be_sse41 = {
     .matvec_q8_0_2 = mh_sse_mv_q8_0_2,
     .matvec_q4_k_2 = mh_sse_mv_q4_k_2,
     .matvec_q6_k_2 = mh_sse_mv_q6_k_2,
+    .matvec_q2_k_2 = mh_mv_q2_k_2,
+    .matvec_q3_k_2 = mh_mv_q3_k_2,
+    .matvec_q5_k_2 = mh_mv_q5_k_2,
     .dequant = mh_dec_any,
 };

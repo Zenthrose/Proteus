@@ -2,6 +2,7 @@
  * cache may be, and the one fixed set of buffers the store owns. */
 #include <fcntl.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -74,10 +75,182 @@ int ws_resident_fits(size_t file_bytes, size_t spare_bytes)
     return spare_bytes > 0 && file_bytes <= spare_bytes;
 }
 
+/* read a range into a caller buffer in chunk-sized aligned pieces: the buffer
+ * needs MH_WS_ALIGN bytes of slack after n for the aligned tail over-read */
+int ws_load_range(mh_ws *ws, uint64_t off, void *dst, size_t n)
+{
+    unsigned char *p = (unsigned char *)dst;
+    size_t done = 0;
+    while (done < n) {
+        size_t k = n - done;
+        if (k > ws->chunk) k = ws->chunk;
+        if (ws_read_into(ws, off + done, p + done, k) != (ssize_t)k) return -1;
+        done += k;
+    }
+    return 0;
+}
+
+/* selective resident lookup: full-file residency first, then the segments */
+const void *ws_resident_ptr(const mh_ws *ws, uint64_t off, size_t n)
+{
+    if (!ws || !n) return NULL;
+    if (ws->resident && off <= ws->resident_bytes && n <= ws->resident_bytes - off)
+        return ws->resident + off;
+    for (int i = 0; i < ws->n_seg; i++) {
+        const struct mh_ws_seg *s = &ws->seg[i];
+        if (off >= s->off && off - s->off <= s->n && n <= s->n - (size_t)(off - s->off))
+            return s->ptr + (size_t)(off - s->off);
+    }
+    return NULL;
+}
+
+int ws_partial_resident(const mh_ws *ws)
+{
+    return ws && ws->n_seg > 0;
+}
+
+/* Priority for selective residency: output and token embedding first, then
+ * attention and short convolution, then small shared/router tensors, then the
+ * dense feed forward. Routed-expert stacks are never put in the static arena;
+ * their hot slices are pinned dynamically. */
+static int seg_priority(const char *name, size_t nbytes)
+{
+    if (!name) return 4;
+    if (strstr(name, "output.weight")) return 0;
+    if (strstr(name, "token_embd")) return 1;
+    if (strstr(name, "_exps")) return 9;
+    if (strstr(name, "attn_") || strstr(name, "shortconv.") || strstr(name, "kv_a")) return 2;
+    if (strstr(name, "shexp") || strstr(name, "gate_inp") || nbytes <= (4u << 20)) return 3;
+    if (strstr(name, "ffn_")) return 4;
+    return 5;
+}
+
+typedef struct {
+    size_t idx, nbytes, need;
+    int prio;
+} seg_cand;
+
+static int cand_cmp(const void *a, const void *b)
+{
+    const seg_cand *x = (const seg_cand *)a;
+    const seg_cand *y = (const seg_cand *)b;
+    if (x->prio != y->prio) return x->prio - y->prio;
+    if (x->nbytes != y->nbytes) return x->nbytes > y->nbytes ? -1 : 1;
+    return x->idx < y->idx ? -1 : x->idx > y->idx;
+}
+
+static size_t align_seg(size_t n)
+{
+    return (n + MH_WS_ALIGN - 1) / MH_WS_ALIGN * MH_WS_ALIGN;
+}
+
+void ws_plan_model(mh_ws *ws, const mh_gguf *g)
+{
+    if (!ws || ws->layout_done || !g) return;
+    ws->layout_done = 1;
+    if (ws->resident || ws->second || mh_ws_no_resident || ws->n_seg) return;
+    if (!ws->file_bytes || g->n_tensors <= 0) return;
+
+    const size_t avail = mh_mem_plan_resident_partial_avail();
+    if (avail < (64u << 10)) return;
+    const int routed = g->n_expert > 0;
+    /* Keep a share for hot routed experts that are used again and again. */
+    size_t hot_reserve = 0;
+    if (routed) {
+        hot_reserve = avail / 4;
+        const size_t cap = (size_t)512 << 20;
+        if (hot_reserve > cap) hot_reserve = cap;
+        hot_reserve &= ~(size_t)4095;
+    }
+    size_t budget = avail > hot_reserve ? avail - hot_reserve : 0;
+
+    seg_cand *cs = malloc(sizeof *cs * (size_t)g->n_tensors);
+    if (!cs) return;
+    int nc = 0;
+    for (int i = 0; i < g->n_tensors; i++) {
+        const mh_tensor *t = &g->tensors[i];
+        if (!t->nbytes) continue;
+        if (t->offset >= ws->file_bytes || t->nbytes > ws->file_bytes - t->offset) continue;
+        int pr = seg_priority(t->name, t->nbytes);
+        if (pr >= 9) continue;
+        cs[nc].idx = (size_t)i;
+        cs[nc].nbytes = t->nbytes;
+        cs[nc].need = align_seg(t->nbytes);
+        cs[nc].prio = pr;
+        nc++;
+    }
+    qsort(cs, (size_t)nc, sizeof *cs, cand_cmp);
+
+    size_t *chosen = malloc(sizeof *chosen * (size_t)(nc ? nc : 1));
+    if (!chosen) { free(cs); return; }
+    size_t total = 0;
+    int nch = 0;
+    for (int i = 0; i < nc; i++) {
+        if (cs[i].need > budget || total > budget - cs[i].need) continue;
+        chosen[nch++] = cs[i].idx;
+        total += cs[i].need;
+    }
+    free(cs);
+
+    /* The arena needs one extra alignment block for the aligned tail read.
+     * Routed models leave most of the resident share unused by the static
+     * picks, so give the rest to the hot-expert budget instead of keeping only
+     * the small fixed reserve: a token's expert working set can be larger. */
+    const size_t arena_bytes = total ? total + MH_WS_ALIGN : 0;
+    if (routed) hot_reserve = arena_bytes < avail ? avail - arena_bytes : 0;
+    size_t commit = arena_bytes + hot_reserve;
+    if (arena_bytes) commit = commit;   /* already page aligned */
+    if (!commit) { free(chosen); return; }
+    size_t got = mh_mem_plan_take_resident_partial(commit);
+    if (got < arena_bytes) {
+        if (got) mh_mem_plan_return_resident(got);
+        free(chosen);
+        return;
+    }
+    unsigned char *arena = NULL;
+    if (arena_bytes) {
+        arena = mh_alloc_aligned(arena_bytes, MH_WS_ALIGN);
+        if (!arena) {
+            mh_mem_plan_return_resident(got);
+            free(chosen);
+            return;
+        }
+        ws->seg = mh_alloc(sizeof *ws->seg * (size_t)(nch ? nch : 1));
+        if (!ws->seg) {
+            free(arena);
+            mh_mem_plan_return_resident(got);
+            free(chosen);
+            return;
+        }
+        ws->seg_arena = arena;
+        ws->seg_bytes_total = got;
+        size_t pos = 0;
+        for (int i = 0; i < nch; i++) {
+            const mh_tensor *t = &g->tensors[chosen[i]];
+            unsigned char *dst = arena + pos;
+            if (ws_load_range(ws, t->offset, dst, t->nbytes) != 0) continue;
+            struct mh_ws_seg *s = &ws->seg[ws->n_seg++];
+            s->off = t->offset;
+            s->n = t->nbytes;
+            s->ptr = dst;
+            s->hot = 0;
+            s->stamp = 0;
+            pos += align_seg(t->nbytes);
+            ws->seg_bytes += t->nbytes;
+        }
+    }
+    free(chosen);
+    const size_t rest = got > arena_bytes ? got - arena_bytes : 0;
+    ws->hot_budget = rest;
+    ws->cap_seg = nch;
+}
+
 static int ws_open_ex(mh_ws *ws, const char *path, size_t chunk, int direct,
                       size_t cache_bytes, int second, int routed)
 {
     memset(ws, 0, sizeof *ws);
+    ws->fd = -1;
+    ws->second = second;
     snprintf(ws->path, sizeof ws->path, "%s", path);
     int flags = O_RDONLY | O_CLOEXEC;
     if (direct > 0) flags |= O_DIRECT;
@@ -221,6 +394,10 @@ void ws_close(mh_ws *ws)
     free(ws->pre_buf[0]);
     free(ws->pre_buf[1]);
     free(ws->resident);
+    for (int i = 0; i < ws->n_seg; i++)
+        if (ws->seg[i].hot) free(ws->seg[i].ptr);
+    free(ws->seg);
+    free(ws->seg_arena);
     for (int i = 0; i < ws->rep8_n; i++) mh_i8_repack_free(ws->rep8[i].rep);
     free(ws->rep8);
     mh_free_lazy(ws->cache, ws->cache_map_bytes);

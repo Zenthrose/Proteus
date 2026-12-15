@@ -310,6 +310,15 @@ static int gguf_read(mh_gguf *g, const char *path, char *err, size_t errcap)
     g->eps = 1e-5f;
     g->rope_theta = 10000.0f;
     g->rope_scale = 1.0f;
+    g->rope_factor = 1.0f;
+    g->rope_orig_ctx = 0.0f;
+    g->rope_beta_fast = 32.0f;
+    g->rope_beta_slow = 1.0f;
+    g->rope_mscale = 0.0f;
+    g->rope_mscale_all_dim = 0.0f;
+    g->rope_attn_factor = 1.0f;
+    g->rope_low_freq = 1.0f;
+    g->rope_high_freq = 4.0f;
     g->bos = 1;
     g->eos = 2;
     /* unknown until the key or the tokenizer type says: a byte level BPE file
@@ -395,6 +404,13 @@ static int gguf_read(mh_gguf *g, const char *path, char *err, size_t errcap)
         } else if (strcmp(key, "tokenizer.ggml.add_bos_token") == 0) {
             uint32_t v = 1;
             if (read_scalar_u32(&r, type, &v) == 0) { g->add_bos = v ? 1 : 0; handled = 1; }
+        } else if (strcmp(key, "tokenizer.chat_template") == 0 && type == GV_STRING) {
+            char *s = NULL;
+            if (rd_string(&r, &s, 0) == 0) {
+                free(g->chat_template);
+                g->chat_template = s;
+                handled = 1;
+            }
         } else if (strncmp(key, "clip.audio.", 11) == 0) {
             /* The audio tower has its own sizes: they go into audio_* fields so
              * the vision tower's sizes stay untouched. */
@@ -490,6 +506,48 @@ static int gguf_read(mh_gguf *g, const char *path, char *err, size_t errcap)
             handled = read_scalar_f32(&r, type, &g->rope_theta) == 0;
         } else if (key_is(key, "rope.scale_linear")) {
             handled = read_scalar_f32(&r, type, &g->rope_scale) == 0;
+        } else if (key_is(key, "rope.scaling.type") && type == GV_STRING) {
+            char *s = NULL;
+            if (rd_string(&r, &s, 0) == 0) {
+                snprintf(g->rope_type_name, sizeof g->rope_type_name, "%s", s);
+                char low[32];
+                size_t n = strlen(s);
+                if (n >= sizeof low) n = sizeof low - 1;
+                for (size_t i = 0; i < n; i++) {
+                    char c = s[i];
+                    low[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+                }
+                low[n] = 0;
+                if (strcmp(low, "none") == 0) g->rope_type = 0;
+                else if (strcmp(low, "linear") == 0) g->rope_type = 1;
+                else if (strcmp(low, "yarn") == 0) g->rope_type = 2;
+                else if (strcmp(low, "llama3") == 0) g->rope_type = 3;
+                else if (strcmp(low, "dynamic") == 0) g->rope_type = 4;
+                else g->rope_type = -1;
+                free(s);
+                handled = 1;
+            }
+        } else if (key_is(key, "rope.scaling.factor")) {
+            handled = read_scalar_f32(&r, type, &g->rope_factor) == 0;
+        } else if (key_is(key, "rope.scaling.original_context_length")) {
+            handled = read_scalar_f32(&r, type, &g->rope_orig_ctx) == 0;
+        } else if (key_is(key, "rope.scaling.beta_fast")) {
+            handled = read_scalar_f32(&r, type, &g->rope_beta_fast) == 0;
+        } else if (key_is(key, "rope.scaling.beta_slow")) {
+            handled = read_scalar_f32(&r, type, &g->rope_beta_slow) == 0;
+        } else if (key_is(key, "rope.scaling.mscale")) {
+            handled = read_scalar_f32(&r, type, &g->rope_mscale) == 0;
+        } else if (key_is(key, "rope.scaling.mscale_all_dim")) {
+            handled = read_scalar_f32(&r, type, &g->rope_mscale_all_dim) == 0;
+        } else if (key_is(key, "rope.scaling.attn_factor")) {
+            handled = read_scalar_f32(&r, type, &g->rope_attn_factor) == 0;
+        } else if (key_is(key, "rope.scaling.low_freq_factor")) {
+            handled = read_scalar_f32(&r, type, &g->rope_low_freq) == 0;
+        } else if (key_is(key, "rope.scaling.high_freq_factor")) {
+            handled = read_scalar_f32(&r, type, &g->rope_high_freq) == 0;
+        } else if (key_is(key, "rope.scaling.finetuned")) {
+            uint32_t v = 0;
+            if (read_scalar_u32(&r, type, &v) == 0) { g->rope_finetuned = v ? 1 : 0; handled = 1; }
         } else if (key_is(key, "rope.dimension_count")) {
             handled = read_scalar_u32(&r, type, &g->rope_dim) == 0;
         } else if (key_is(key, "attention.kv_lora_rank")) {
@@ -518,6 +576,11 @@ static int gguf_read(mh_gguf *g, const char *path, char *err, size_t errcap)
             if (read_scalar_u32(&r, type, &v) == 0) { g->gating_func = (int)v; handled = 1; }
         } else if (key_is(key, "attention.sliding_window")) {
             handled = read_scalar_u32(&r, type, &g->swa_window) == 0;
+        } else if (key_is(key, "attention.query_pre_attn_scalar")) {
+            handled = read_scalar_f32(&r, type, &g->query_pre_attn_scalar) == 0;
+        } else if (key_is(key, "attn_logit_softcapping") ||
+                   key_is(key, "attention.logit_softcapping")) {
+            handled = read_scalar_f32(&r, type, &g->attn_logit_softcap) == 0;
         } else if (key_is(key, "attention.shared_kv_layers")) {
             handled = read_scalar_u32(&r, type, &g->shared_kv) == 0;
         } else if (key_is(key, "embedding_length_per_layer_input")) {
@@ -757,6 +820,13 @@ static int gguf_read(mh_gguf *g, const char *path, char *err, size_t errcap)
     if (g->n_head_kv == 0) g->n_head_kv = g->n_head;
     if (g->arch[0] == 0) snprintf(g->arch, sizeof g->arch, "llama");
     if (!(g->rope_scale > 0.0f)) g->rope_scale = 1.0f;
+    if (!(g->rope_factor > 0.0f)) g->rope_factor = 1.0f;
+    if (g->rope_type == 1 && g->rope_factor > 0.0f && g->rope_scale == 1.0f)
+        g->rope_scale = g->rope_factor;
+    if (g->rope_type < 0) {
+        snprintf(err, errcap, "unsupported rope scaling type \"%s\"", g->rope_type_name);
+        return -1;
+    }
     return 0;
 }
 
@@ -770,6 +840,7 @@ void gguf_free(mh_gguf *g)
     free(g->tok_types);
     free(g->swa);
     free(g->kv_head);
+    free(g->chat_template);
     free(g->tensors);
     memset(g, 0, sizeof *g);
 }
@@ -834,6 +905,8 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
     m->idx_bias_q = mh_alloc(sizeof(int) * L);
     m->idx_bias_k = mh_alloc(sizeof(int) * L);
     m->idx_bias_v = mh_alloc(sizeof(int) * L);
+    m->idx_attn_qkv = mh_alloc(sizeof(int) * L);
+    m->idx_bias_qkv = mh_alloc(sizeof(int) * L);
     m->idx_q_norm = mh_alloc(sizeof(int) * L);
     m->idx_k_norm = mh_alloc(sizeof(int) * L);
     m->idx_kv_a = mh_alloc(sizeof(int) * L);
@@ -853,6 +926,21 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
      * architecture name. Any dense block of the llama/qwen shape runs; a file
      * that needs math this engine does not have says exactly which piece is
      * missing, instead of failing on a tensor name halfway through a run. */
+    for (int l = 0; l < L; l++) {
+        m->idx_attn_qkv[l] = -1;
+        m->idx_bias_qkv[l] = -1;
+    }
+    if (find_idx_opt(g, "blk.0.attn_sinks.weight", -1) >= 0) {
+        snprintf(err, errcap, "%s: arch \"%s\" has attention sinks, which this build "
+                              "does not implement", path, g->arch);
+        goto fail;
+    }
+    if (find_idx_opt(g, "blk.0.ffn_gate_up_exps.weight", -1) >= 0 ||
+        find_idx_opt(g, "blk.0.ffn_gate_up.weight", -1) >= 0) {
+        snprintf(err, errcap, "%s: arch \"%s\" packs gate and up weights into one tensor "
+                              "(ffn_gate_up); that block is not implemented", path, g->arch);
+        goto fail;
+    }
     if (find_idx_opt(g, "token_embd.weight", -1) < 0) {
         if (strcmp(g->arch, "clip") == 0)
             snprintf(err, errcap, "%s: not a language model (arch \"clip\": a vision/audio "
@@ -911,9 +999,12 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
         m->g.add_bos = 1;
     }
 
-    /* gemma 4: every token carries a small embedding per layer, and a run of
-     * the last layers reads the k/v of the first ones. */
+    /* gemma 2/3 dense blocks wrap the attention and feed-forward outputs in
+     * their own norms; gemma 4 has these too but runs its own PLE block. */
     m->is_ple = find_idx_opt(g, "per_layer_token_embd.weight", -1) >= 0;
+    m->has_sandwich = !m->is_ple && !m->is_lfm3 &&
+                      find_idx_opt(g, "blk.0.post_attention_norm.weight", -1) >= 0 &&
+                      find_idx_opt(g, "blk.0.post_ffw_norm.weight", -1) >= 0;
     if (m->is_ple) {
         if (!g->ple_dim) {
             snprintf(err, errcap, "%s: per layer embeddings need "
@@ -950,13 +1041,7 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
         if (m->g.n_dense > m->g.n_layer) m->g.n_dense = m->g.n_layer;
     }
 
-    if (find_idx_opt(g, "blk.0.attn_qkv.weight", -1) >= 0 &&
-        find_idx_opt(g, "blk.0.attn_q.weight", -1) < 0) {
-        snprintf(err, errcap, "%s: arch \"%s\" packs q, k and v into one matrix "
-                              "(attn_qkv); that block is not implemented", path, g->arch);
-        goto fail;
-    }
-    if (g->n_ff == 0) {
+    if (g->n_ff == 0 && !m->is_moe) {
         snprintf(err, errcap, "missing feed_forward_length in %s", path);
         goto fail;
     }
@@ -974,9 +1059,26 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
         /* every kind of attention layer keeps q and the output matrix under the
          * same name; a conv layer of lfm3 has neither */
         if (!(m->is_lfm3 && m->is_conv[l])) {
-            if ((m->idx_attn_q[l] = find_idx(g, "blk.%d.attn_q.weight", l, err, errcap)) < 0) goto fail;
+            const int qkv = find_idx_opt(g, "blk.%d.attn_qkv.weight", l);
+            const int q = find_idx_opt(g, "blk.%d.attn_q.weight", l);
+            if (q >= 0) {
+                m->idx_attn_q[l] = q;
+            } else if (qkv >= 0 && !m->is_mla && !m->is_ple && !m->is_lfm3) {
+                m->idx_attn_q[l] = qkv;
+                m->idx_attn_qkv[l] = qkv;
+                m->has_qkv = 1;
+            } else if (qkv >= 0) {
+                snprintf(err, errcap, "%s: layer %d uses fused attn_qkv, which "
+                                      "this block type does not support", path, l);
+                goto fail;
+            } else {
+                snprintf(err, errcap, "missing tensor blk.%d.attn_q.weight", l);
+                goto fail;
+            }
             if ((m->idx_attn_out[l] = find_idx(g, "blk.%d.attn_output.weight", l, err, errcap)) < 0) goto fail;
         }
+        m->idx_bias_qkv[l] = m->idx_attn_qkv[l] >= 0
+                                 ? find_idx_opt(g, "blk.%d.attn_qkv.bias", l) : -1;
         m->idx_bias_q[l] = find_idx_opt(g, "blk.%d.attn_q.bias", l);
         m->idx_bias_k[l] = find_idx_opt(g, "blk.%d.attn_k.bias", l);
         m->idx_bias_v[l] = find_idx_opt(g, "blk.%d.attn_v.bias", l);
@@ -1016,6 +1118,10 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
             if ((m->idx_kb[l] = find_idx(g, "blk.%d.attn_k_b.weight", l, err, errcap)) < 0) goto fail;
             if ((m->idx_vb[l] = find_idx(g, "blk.%d.attn_v_b.weight", l, err, errcap)) < 0) goto fail;
             if ((m->idx_kv_a_norm[l] = find_idx(g, "blk.%d.attn_kv_a_norm.weight", l, err, errcap)) < 0) goto fail;
+        } else if (m->idx_attn_qkv[l] >= 0) {
+            /* q, k and v are row slices of the one fused matrix */
+            m->idx_attn_k[l] = m->idx_attn_qkv[l];
+            m->idx_attn_v[l] = m->idx_attn_qkv[l];
         } else {
             m->idx_attn_k[l] = find_idx_opt(g, "blk.%d.attn_k.weight", l);
             m->idx_attn_v[l] = find_idx_opt(g, "blk.%d.attn_v.weight", l);
@@ -1053,7 +1159,8 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
         }
     }
     m->has_bias = 0;
-    for (int l = 0; l < L; l++) if (m->idx_bias_q[l] >= 0) m->has_bias = 1;
+    for (int l = 0; l < L; l++)
+        if (m->idx_bias_q[l] >= 0 || m->idx_bias_qkv[l] >= 0) m->has_bias = 1;
     /* qk norm is a per head vector; every attention layer must have both
      * halves or none, otherwise the half that exists would be silently
      * ignored. A conv layer of lfm3 has neither. */
@@ -1071,6 +1178,24 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
         if (!(m->is_ple && m->idx_attn_k[l] < 0)) {
             snprintf(err, errcap, "%s: layer %d has attn_q_norm but no attn_k_norm", path, l);
             goto fail;
+        }
+    }
+
+    if (m->has_sandwich) {
+        m->idx_post_attn_norm = mh_alloc(sizeof(int) * L);
+        m->idx_post_ffn_norm = mh_alloc(sizeof(int) * L);
+        if (!m->idx_post_attn_norm || !m->idx_post_ffn_norm) {
+            snprintf(err, errcap, "out of memory");
+            goto fail;
+        }
+        for (int l = 0; l < L; l++) {
+            m->idx_post_attn_norm[l] = find_idx_opt(g, "blk.%d.post_attention_norm.weight", l);
+            m->idx_post_ffn_norm[l] = find_idx_opt(g, "blk.%d.post_ffw_norm.weight", l);
+            if (m->idx_post_attn_norm[l] < 0 || m->idx_post_ffn_norm[l] < 0) {
+                snprintf(err, errcap, "%s: layer %d is missing its post-attention or "
+                                      "post-ffn norm", path, l);
+                goto fail;
+            }
         }
     }
 
@@ -1141,12 +1266,31 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
         }
         const mh_tensor *ql = &g->tensors[m->idx_attn_q[l]];
         uint64_t rows = ql->ne[1] ? ql->ne[1] : ql->ne[0];
-        if (g->n_head == 0 || rows % (uint64_t)g->n_head) {
-            snprintf(err, errcap, "attn_q of layer %d has %llu rows, which does not divide by %u heads",
-                     l, (unsigned long long)rows, g->n_head);
-            goto fail;
+        if (m->idx_attn_qkv[l] >= 0) {
+            const uint64_t denom = (uint64_t)g->n_head + 2 * (uint64_t)g->n_head_kv;
+            int hd = 0;
+            if (g->key_length) hd = (int)g->key_length;
+            else if (denom && rows % denom == 0) hd = (int)(rows / denom);
+            if (hd <= 0 || rows != (uint64_t)hd * denom) {
+                snprintf(err, errcap, "attn_qkv of layer %d has %llu rows, which do not "
+                                      "split into %u q heads and %u kv heads of one width",
+                         l, (unsigned long long)rows, g->n_head, g->n_head_kv);
+                goto fail;
+            }
+            if (g->value_length && (int)g->value_length != hd) {
+                snprintf(err, errcap, "%s: fused attn_qkv needs one head width for k and v "
+                                      "(%u and %u)", path, g->key_length, g->value_length);
+                goto fail;
+            }
+            m->hd_layer[l] = hd;
+        } else {
+            if (g->n_head == 0 || rows % (uint64_t)g->n_head) {
+                snprintf(err, errcap, "attn_q of layer %d has %llu rows, which does not divide by %u heads",
+                         l, (unsigned long long)rows, g->n_head);
+                goto fail;
+            }
+            m->hd_layer[l] = (int)(rows / (uint64_t)g->n_head);
         }
-        m->hd_layer[l] = (int)(rows / (uint64_t)g->n_head);
         if (m->hd_layer[l] > m->max_hd) m->max_hd = m->hd_layer[l];
         m->rd_layer[l] = m->hd_layer[l];
         /* gemma: the layer `shared` steps before owns the k/v this one reads,
@@ -1181,9 +1325,25 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
     }
     if (m->max_ff < (int)g->n_ff) m->max_ff = (int)g->n_ff;
     if (m->max_ff < (int)g->n_ff_exp) m->max_ff = (int)g->n_ff_exp;
-    m->embd_scale = m->is_ple ? sqrtf((float)g->n_embd) : 1.0f;
-    m->act_gelu = m->is_ple;
+    /* gemma scales its token embeddings by sqrt(n_embd) and uses gelu; the
+     * gemma3-style dense blocks need the same rule as the gemma4 PLE block */
+    const int gemma_family = strstr(g->arch, "gemma") != NULL;
+    m->embd_scale = (m->is_ple || gemma_family) ? sqrtf((float)g->n_embd) : 1.0f;
+    m->act_gelu = m->is_ple || gemma_family;
     m->logit_softcap = g->logit_softcap;
+    m->query_scale = g->query_pre_attn_scalar > 0.0f
+                         ? 1.0f / sqrtf(g->query_pre_attn_scalar) : 0.0f;
+    m->attn_softcap = g->attn_logit_softcap;
+    m->rope_type = g->rope_type;
+    m->rope_factor = g->rope_factor > 0.0f ? g->rope_factor : 1.0f;
+    m->rope_orig_ctx = g->rope_orig_ctx > 0.0f
+                           ? g->rope_orig_ctx : (float)(g->n_ctx ? g->n_ctx : 4096);
+    m->rope_beta_fast = g->rope_beta_fast > 0.0f ? g->rope_beta_fast : 32.0f;
+    m->rope_beta_slow = g->rope_beta_slow > 0.0f ? g->rope_beta_slow : 1.0f;
+    m->rope_mscale = g->rope_mscale;
+    m->rope_attn_factor = g->rope_attn_factor > 0.0f ? g->rope_attn_factor : 1.0f;
+    m->rope_low_freq = g->rope_low_freq > 0.0f ? g->rope_low_freq : 1.0f;
+    m->rope_high_freq = g->rope_high_freq > 0.0f ? g->rope_high_freq : 4.0f;
 
     m->n_vocab = (int)g->tensors[m->idx_tok_embd].ne[1];
     /* the vocabulary decides how many logits exist, and the output matrix fills
@@ -1229,6 +1389,24 @@ int mh_model_load(mh_model *m, const char *path, char *err, size_t errcap)
         }
         m->q_dim = (int)q_rows;
         m->head_dim = (int)g->v_mla;
+    } else if (m->idx_attn_qkv[first_attn] >= 0) {
+        const uint64_t denom = (uint64_t)g->n_head + 2 * (uint64_t)g->n_head_kv;
+        int hd = 0;
+        if (g->key_length) hd = (int)g->key_length;
+        else if (denom && q_rows % denom == 0) hd = (int)(q_rows / denom);
+        if (hd <= 0 || q_rows != (uint64_t)hd * denom) {
+            snprintf(err, errcap, "attn_qkv has %llu rows, which do not split into "
+                                  "%u q heads and %u kv heads of one width",
+                     (unsigned long long)q_rows, g->n_head, g->n_head_kv);
+            goto fail;
+        }
+        if (g->value_length && (int)g->value_length != hd) {
+            snprintf(err, errcap, "%s: fused attn_qkv needs one head width for k and v "
+                                  "(%u and %u)", path, g->key_length, g->value_length);
+            goto fail;
+        }
+        m->head_dim = hd;
+        m->q_dim = (int)g->n_head * hd;
     } else {
         const mh_tensor *k = &g->tensors[m->idx_attn_k[first_attn]];
         if (g->key_length) {
@@ -1275,6 +1453,8 @@ void mh_model_free(mh_model *m)
     free(m->idx_bias_q);
     free(m->idx_bias_k);
     free(m->idx_bias_v);
+    free(m->idx_attn_qkv);
+    free(m->idx_bias_qkv);
     free(m->idx_q_norm);
     free(m->idx_k_norm);
     free(m->idx_kv_a);

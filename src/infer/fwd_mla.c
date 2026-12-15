@@ -127,7 +127,22 @@ int fwd_mla_layer(mh_ctx *c, int l, int pos, fwd_slice *s)
          * adjacent pairs, not half-split ones */
         for (int h = 0; h < nh; h++)
             memcpy(c->qpe + (size_t)h * rd, q[i] + (size_t)h * km + nope, sizeof(float) * (size_t)rd);
-        mh_rope_pairs(c->qpe, kpe, nh, 1, rd, (double)p / (double)c->rope_scale, c->rope_theta);
+        if (c->rope_type > 0) {
+            mh_rope_cfg rc;
+            memset(&rc, 0, sizeof rc);
+            rc.type = c->rope_type;
+            rc.factor = c->rope_factor;
+            rc.orig_ctx = c->rope_orig_ctx;
+            rc.beta_fast = c->rope_beta_fast;
+            rc.beta_slow = c->rope_beta_slow;
+            rc.mscale = c->rope_mscale;
+            rc.attn_factor = c->rope_attn_factor;
+            rc.low_freq = c->rope_low_freq;
+            rc.high_freq = c->rope_high_freq;
+            mh_rope_scaled(c->qpe, kpe, nh, 1, rd, (double)p, c->rope_theta, &rc, 1);
+        } else {
+            mh_rope_pairs(c->qpe, kpe, nh, 1, rd, (double)p / (double)c->rope_scale, c->rope_theta);
+        }
 
         /* u for this token came from the batched read above */
         const float *ub = c->mla_ub + (size_t)i * (size_t)nh * (size_t)kl;

@@ -13,8 +13,11 @@
 #include "infer/forward.h"
 #include "math/math.h"
 #include "model/gguf.h"
+#include "model/grammar.h"
+#include "model/reason.h"
 #include "model/sampler.h"
 #include "model/tokenizer.h"
+#include "model/chat_template.h"
 #include "model/weightstore.h"
 #include "audio/audio.h"
 #include "vision/lfm3gen.h"
@@ -55,6 +58,15 @@ struct mh_session {
     int no_bos, top_k;
     float repeat_penalty;
     unsigned seed;
+    float min_p, presence_penalty, frequency_penalty, typical_p;
+    char *stops[MH_SESSION_MAX_STOPS];
+    int n_stops;
+    int bias_ids[MH_SESSION_MAX_BIAS];
+    float bias_values[MH_SESSION_MAX_BIAS];
+    int n_bias;
+    mh_grammar *gram;
+    char *last_reason;
+    size_t last_reason_len, last_reason_cap;
 
     /* the vision half, when one is attached, and the image for the next turn */
     mh_mmproj mm;
@@ -78,6 +90,85 @@ typedef struct {
 
 static double now_s(void) { return mh_now(); }
 
+static int gram_tok_text(void *ud, int id, char *buf, size_t cap)
+{
+    return (int)tok_text((const mh_tokenizer *)ud, id, buf, cap);
+}
+
+/* callback for the reason splitter: reasoning goes to its own buffer and
+ * callback, visible text goes to the caller's reply and on_token */
+typedef struct {
+    mh_session *s;
+    const mh_gen_cb *cb;
+    char *reply;
+    size_t replycap;
+    size_t *ro;
+    int *cut;
+} reason_out;
+
+static void reason_emit(void *ud, int reasoning, const char *text, size_t len)
+{
+    reason_out *o = ud;
+    if (!o || !text || !len) return;
+    if (reasoning) {
+        mh_session *s = o->s;
+        if (s->last_reason_len + len + 1 > s->last_reason_cap) {
+            size_t ncap = s->last_reason_cap ? s->last_reason_cap : 1024;
+            while (ncap < s->last_reason_len + len + 1) ncap *= 2;
+            char *np = realloc(s->last_reason, ncap);
+            if (!np) return;
+            s->last_reason = np;
+            s->last_reason_cap = ncap;
+        }
+        memcpy(s->last_reason + s->last_reason_len, text, len);
+        s->last_reason_len += len;
+        s->last_reason[s->last_reason_len] = 0;
+        if (o->cb && o->cb->on_reasoning) {
+            char *tmp = malloc(len + 1);
+            if (tmp) {
+                memcpy(tmp, text, len);
+                tmp[len] = 0;
+                o->cb->on_reasoning(o->cb->ud, tmp);
+                free(tmp);
+            }
+        }
+        return;
+    }
+    if (o->reply && *o->ro + len + 1 < o->replycap) {
+        memcpy(o->reply + *o->ro, text, len);
+        *o->ro += len;
+        o->reply[*o->ro] = 0;
+    } else if (o->reply && !*o->cut) {
+        *o->cut = 1;
+        MH_LOG("the reply is cut at %zu bytes: the caller's buffer is full", o->replycap);
+    }
+    if (o->cb && o->cb->on_token) {
+        char *tmp = malloc(len + 1);
+        if (tmp) {
+            memcpy(tmp, text, len);
+            tmp[len] = 0;
+            o->cb->on_token(o->cb->ud, tmp);
+            free(tmp);
+        }
+    }
+}
+
+/* bytes at the tail of text that could begin a stop string */
+static size_t stop_hold(const char *text, size_t len, char *const *stops, int n_stops)
+{
+    size_t hold = 0;
+    for (int i = 0; i < n_stops; i++) {
+        const char *st = stops[i];
+        if (!st || !*st) continue;
+        const size_t sl = strlen(st);
+        if (sl <= 1) continue;
+        const size_t lim = sl - 1 < len ? sl - 1 : len;
+        for (size_t k = lim; k > hold; k--)
+            if (memcmp(text + len - k, st, k) == 0) { hold = k; break; }
+    }
+    return hold;
+}
+
 /* a prompt of 40 turns has a few hundred control tokens; this is generous */
 #define MH_CONV_MARKS 4096
 
@@ -99,6 +190,10 @@ const char *session_model(const mh_session *s) { return s ? s->path : ""; }
 const char *session_arch(const mh_session *s) { return s ? s->arch : ""; }
 const char *session_backend(const mh_session *s) { return s ? s->be : ""; }
 int session_ctx(const mh_session *s) { return s ? s->c.n_ctx : 0; }
+const char *session_last_reasoning(const mh_session *s)
+{
+    return s && s->last_reason ? s->last_reason : "";
+}
 
 int session_token_count(mh_session *s, const char *text)
 {
@@ -125,6 +220,14 @@ int session_token_count_upto(mh_session *s, const char *text, int limit)
 }
 int session_threads(const mh_session *s) { return s ? ws_threads(&s->ws) : 0; }
 int session_busy(const mh_session *s) { return s && s->busy; }
+void session_set_turn_sampling(mh_session *s, int top_k, float repeat_penalty,
+                               unsigned seed)
+{
+    if (!s) return;
+    if (top_k > 0) s->top_k = top_k;
+    if (repeat_penalty > 0.0f) s->repeat_penalty = repeat_penalty;
+    if (seed) s->seed = seed;
+}
 int session_ask(mh_session *s, const char *prompt, int max_tokens, float temp,
                 float top_p, int greedy, const mh_gen_cb *cb, mh_stats *st,
                 char *reply, size_t replycap, char *err, size_t errcap)
@@ -433,6 +536,20 @@ mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
     s->top_k = (o && o->top_k > 0) ? o->top_k : 40;
     s->repeat_penalty = (o && o->repeat_penalty > 0.0f) ? o->repeat_penalty : 1.05f;
     s->seed = (o && o->seed) ? o->seed : 1234u;
+    if (o) {
+        s->min_p = o->min_p > 0.0f ? o->min_p : 0.0f;
+        s->presence_penalty = o->presence_penalty;
+        s->frequency_penalty = o->frequency_penalty;
+        s->typical_p = o->typical_p;
+        s->n_stops = o->n_stops > MH_SESSION_MAX_STOPS ? MH_SESSION_MAX_STOPS : o->n_stops;
+        for (int i = 0; i < s->n_stops; i++)
+            s->stops[i] = o->stop[i] ? strdup(o->stop[i]) : NULL;
+        s->n_bias = o->n_bias > MH_SESSION_MAX_BIAS ? MH_SESSION_MAX_BIAS : o->n_bias;
+        for (int i = 0; i < s->n_bias; i++) {
+            s->bias_ids[i] = o->bias_ids[i];
+            s->bias_values[i] = o->bias_values[i];
+        }
+    }
     pthread_mutex_init(&s->gen_mu, NULL);
 
     char e[512] = { 0 };
@@ -463,6 +580,7 @@ mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
         session_close(s);
         return NULL;
     }
+    ws_plan_model(&s->ws, &s->m.g);
     /* the profile line names the cpu count from the affinity mask, so it goes
      * out before ws_set_threads pins the caller to one cpu */
     {
@@ -530,6 +648,17 @@ mh_session *session_open_opts(const char *model_path, const mh_session_opts *o,
         return NULL;
     }
     find_stop_ids(s);
+    if (o && (o->grammar || o->json_schema)) {
+        char gerr[256] = { 0 };
+        s->gram = o->grammar ? mh_grammar_parse_gbnf(o->grammar, NULL, gerr, sizeof gerr)
+                             : mh_grammar_from_json_schema(o->json_schema, gerr, sizeof gerr);
+        if (!s->gram || mh_grammar_attach_tokens(s->gram, s->m.n_vocab,
+                gram_tok_text, s->tok, gerr, sizeof gerr) != 0) {
+            snprintf(err, errcap, "%s", gerr[0] ? gerr : "cannot build the grammar");
+            session_close(s);
+            return NULL;
+        }
+    }
     return s;
 }
 
@@ -540,6 +669,9 @@ void session_close(mh_session *s)
     free(s->conv);
     free(s->conv_ids);
     free(s->conv_marks);
+    for (int i = 0; i < s->n_stops; i++) free(s->stops[i]);
+    if (s->gram) mh_grammar_free(s->gram);
+    free(s->last_reason);
     if (s->has_mm) mmproj_close(&s->mm);
     if (s->c.n_ctx > 0) fwd_free(&s->c);
     if (s->ws.fd >= 0) ws_close(&s->ws);
@@ -762,6 +894,37 @@ int session_render_family(const char *family, const char *system, const mh_msg *
 void session_render(mh_session *s, const char *system, const mh_msg *msgs, int n,
                     char *out, size_t cap)
 {
+    if (s && s->m.g.chat_template && *s->m.g.chat_template && n >= 0) {
+        mh_chat_msg *cm = n > 0 ? malloc(sizeof *cm * (size_t)n) : NULL;
+        if (n == 0 || cm) {
+            for (int i = 0; i < n; i++) {
+                cm[i].role = msgs[i].role ? msgs[i].role : "user";
+                cm[i].content = msgs[i].content ? msgs[i].content : "";
+            }
+            const int bosid = tok_bos(s->tok), eosid = tok_eos(s->tok);
+            const char *bos = bosid >= 0 ? tok_piece(s->tok, bosid) : "";
+            const char *eos = eosid >= 0 ? tok_piece(s->tok, eosid) : "";
+            const size_t tcap = cap ? cap * 4 + 4096 : 4096;
+            char *tmp = malloc(tcap);
+            char terr[256] = { 0 };
+            if (tmp && chat_template_render(s->m.g.chat_template, system, cm, n, 1,
+                                            bos ? bos : "", eos ? eos : "",
+                                            tmp, tcap, terr, sizeof terr) == 0) {
+                const char *p = tmp;
+                size_t bl = bos ? strlen(bos) : 0;
+                /* the tokenizer adds bos when the file asks; drop a leading
+                 * bos the template wrote so it is not added twice */
+                if (bl && strncmp(p, bos, bl) == 0 &&
+                    (s->no_bos || s->m.g.add_bos)) p += bl;
+                snprintf(out, cap, "%s", p);
+                free(tmp);
+                free(cm);
+                return;
+            }
+            free(tmp);
+            free(cm);
+        }
+    }
     render_tpl(pick_tpl(s), system, msgs, n, out, cap);
 }
 
@@ -907,6 +1070,10 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
     s->busy = 1;
     s->cancel = 0;
     vision_clear_cancel();
+    free(s->last_reason);
+    s->last_reason = NULL;
+    s->last_reason_len = 0;
+    s->last_reason_cap = 0;
     int rc = -1;
 
     /* the prompt is as long as the conversation, so its buffer follows the
@@ -1060,6 +1227,11 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
     /* a greedy turn takes the top token, so it carries no repeat penalty: the
      * penalty would decide a close step that llama.cpp leaves to the logits */
     smp.repeat_penalty = greedy ? 1.0f : s->repeat_penalty;
+    smp.min_p = greedy ? 0.0f : s->min_p;
+    smp.presence_penalty = greedy ? 0.0f : s->presence_penalty;
+    smp.frequency_penalty = greedy ? 0.0f : s->frequency_penalty;
+    smp.typical_p = greedy ? 0.0f : s->typical_p;
+    if (s->gram) mh_grammar_reset(s->gram);
 
     if (cb && cb->on_status) cb->on_status(cb->ud, "decode");
     double t1 = now_s();
@@ -1067,27 +1239,52 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
     int n_recent = 0;
     size_t ro = 0;
     int n_out = 0, cut = 0;
+    char *outbuf = NULL;
+    size_t outlen = 0, outcap = 0, emitted = 0;
+    int stopped_by_str = 0;
+    mh_reason rsn;
+    mh_reason_from_prompt(&rsn, prompt);
+    reason_out rout = { s, cb, reply, replycap, &ro, &cut };
     for (int i = 0; i < max_tokens && s->pos < s->c.n_ctx; i++) {
         if (s->cancel) { rc = -3; break; }
+        if (s->n_bias) sampler_apply_logit_bias(logits, s->m.n_vocab,
+                                               s->bias_ids, s->bias_values, s->n_bias);
+        if (s->gram && mh_grammar_filter(s->gram, logits, s->m.n_vocab,
+                                         tok_eos(s->tok), 1) <= 0) {
+            snprintf(err, errcap, "the grammar allows no next token");
+            free(outbuf);
+            goto out;
+        }
         int id = sampler_pick(&smp, logits, s->m.n_vocab, recent, n_recent);
         if (is_stop(s, id)) break;
+        if (s->gram && mh_grammar_advance_token(s->gram, id) != 0) break;
         const int ctl = s->m.g.tok_types && s->m.g.tok_types[id] == 3;
-        if (!ctl && cb && cb->on_token) {
+        if (!ctl) {
             char buf[512];
             size_t nb = tok_text(s->tok, id, buf, sizeof buf);
             if (nb > 0) {
-                if (reply && ro + nb + 1 < replycap) {
-                    memcpy(reply + ro, buf, nb);
-                    ro += nb;
-                    reply[ro] = 0;
-                } else if (reply && !cut) {
-                    /* say it once instead of returning a short reply as if it
-                     * were the whole one */
-                    cut = 1;
-                    MH_LOG("the reply is cut at %zu bytes: the caller's buffer is full",
-                           replycap);
+                if (outlen + nb + 1 > outcap) {
+                    size_t ncap = outcap ? outcap : 4096;
+                    while (ncap < outlen + nb + 1) ncap *= 2;
+                    char *np = realloc(outbuf, ncap);
+                    if (!np) { free(outbuf); goto out; }
+                    outbuf = np;
+                    outcap = ncap;
                 }
-                cb->on_token(cb->ud, buf);
+                memcpy(outbuf + outlen, buf, nb);
+                outlen += nb;
+                outbuf[outlen] = 0;
+                size_t stop_off = 0;
+                int hit = s->n_stops && sampler_find_stop(outbuf, outlen,
+                        (const char *const *)s->stops, s->n_stops, &stop_off) >= 0;
+                size_t safe = hit ? stop_off
+                                  : outlen - stop_hold(outbuf, outlen, s->stops, s->n_stops);
+                if (safe > emitted) {
+                    const size_t en = safe - emitted;
+                    mh_reason_feed(&rsn, outbuf + emitted, en, reason_emit, &rout);
+                    emitted = safe;
+                }
+                if (hit) { stopped_by_str = 1; break; }
             }
         }
         n_out++;
@@ -1108,6 +1305,13 @@ int session_ask_media(mh_session *s, const char *prompt, const mh_media_list *me
         if (s->pos < s->cap_ids) s->ids[s->n_ids++] = id;
         s->pos++;
     }
+    if (!stopped_by_str && rc != -3 && outbuf && outlen > emitted) {
+        const size_t en = outlen - emitted;
+        mh_reason_feed(&rsn, outbuf + emitted, en, reason_emit, &rout);
+        emitted = outlen;
+    }
+    if (rc != -3) mh_reason_finish(&rsn, reason_emit, &rout);
+    free(outbuf);
     double t_decode = now_s() - t1;
     if (rc == -1) rc = 0;
 

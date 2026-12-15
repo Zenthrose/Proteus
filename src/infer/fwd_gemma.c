@@ -103,10 +103,25 @@ int fwd_gemma_layer(mh_ctx *c, int l, int pos, fwd_slice *s)
                     be->rmsnorm(kb[i] + (size_t)h * hd, kb[i] + (size_t)h * hd, kn, hd, c->eps);
         }
     }
+    mh_rope_cfg rc;
+    memset(&rc, 0, sizeof rc);
+    rc.type = c->rope_type;
+    rc.factor = c->rope_factor;
+    rc.orig_ctx = c->rope_orig_ctx;
+    rc.beta_fast = c->rope_beta_fast;
+    rc.beta_slow = c->rope_beta_slow;
+    rc.mscale = c->rope_mscale;
+    rc.attn_factor = c->rope_attn_factor;
+    rc.low_freq = c->rope_low_freq;
+    rc.high_freq = c->rope_high_freq;
     for (int i = 0; i < n; i++) {
         int p = pos + i;
-        be->rope(q[i], kb[i], nh, own ? nkv : 0, hd, (double)p / (double)c->rope_scale,
-                 m->theta_layer[l]);
+        if (rc.type > 0)
+            mh_rope_scaled(q[i], kb[i], nh, own ? nkv : 0, hd, (double)p,
+                           m->theta_layer[l], &rc, c->rope_adj);
+        else
+            be->rope(q[i], kb[i], nh, own ? nkv : 0, hd, (double)p / (double)c->rope_scale,
+                     m->theta_layer[l]);
         if (own) {
             memcpy(kc + (size_t)p * kw, kb[i], sizeof(float) * (size_t)kw);
             memcpy(vc + (size_t)p * kw, vb[i], sizeof(float) * (size_t)kw);

@@ -88,6 +88,46 @@ for spec in $MODELS; do
     fi
 done
 
+# the chat-mode path for the one thinking model: the GGUF template ends the
+# prompt at the assistant prefix and the model opens its own think block. This
+# prompt runs past the close marker, so stdout must hold the answer "OK" and
+# not the reasoning text. The raw model entry above keeps the one-shot baseline.
+CHAT_MODEL=Models/Kimi-VL-A3B-Thinking-2506.i1-Q4_K_M.gguf
+CHAT_LABEL=kimi-vl-a3b-chat
+CHAT_PROMPT=${CHAT_PROMPT:-"Reply with exactly: OK"}
+CHAT_GEN=${CHAT_GEN:-96}
+if [ ! -f "$CHAT_MODEL" ]; then
+    echo "  skip   $CHAT_LABEL (no $CHAT_MODEL)"
+else
+    if ! raw=$(printf '%s\n/exit\n' "$CHAT_PROMPT" | \
+               taskset -c "$CORES" "$BIN" -m "$CHAT_MODEL" --chat --quiet \
+               -n "$CHAT_GEN" --greedy --repeat 1.0 --threads "$THREADS" \
+               2>/dev/null); then
+        echo "  FAIL   $CHAT_LABEL (the run failed)"
+        fails=$((fails + 1))
+    else
+        nrun=$((nrun + 1))
+        out=$(printf '%s\n' "$raw" | tail -n +2)
+        gold=$DIR/$CHAT_LABEL.txt
+        if [ "$UPDATE" -eq 1 ]; then
+            printf '%s\n' "$out" > "$gold"
+            echo "  write  $CHAT_LABEL"
+        elif [ ! -f "$gold" ]; then
+            echo "  FAIL   $CHAT_LABEL (no baseline: $gold; run with --update)"
+            fails=$((fails + 1))
+        else
+            printf '%s\n' "$out" > "$tmp/out"
+            if cmp -s "$tmp/out" "$gold"; then
+                echo "  pass   $CHAT_LABEL"
+            else
+                echo "  FAIL   $CHAT_LABEL (the reply changed)"
+                diff -u "$gold" "$tmp/out" | sed -n '1,12p' | sed 's/^/         /'
+                fails=$((fails + 1))
+            fi
+        fi
+    fi
+fi
+
 # the image turn: the tower, the projector, the image markers and the text in
 # one path, on a 256x256 picture of a red square and a blue circle
 VPIC=${VPIC:-$DIR/vision.png}

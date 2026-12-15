@@ -167,26 +167,29 @@ void ws_io_rate_note(mh_ws *ws, size_t n, double dt)
 const void *ws_span(mh_ws *ws, uint64_t off, size_t n)
 {
     if (n == 0) return NULL;
-    if (ws->resident && off <= ws->resident_bytes && n <= ws->resident_bytes - off) {
+    const void *rp = ws_resident_ptr(ws, off, n);
+    if (rp) {
         ws->bytes_read += n;
         ws->reads++;
         ws->bytes_ram += n;
         ws->ram_blocks++;
-        return ws->resident + off;
+        return rp;
     }
     int cache_slot = -1;
-    if (ws->cache && n >= MH_CACHE_MIN_READ && n <= ws->chunk && off < ws->cache_bytes) {
-        size_t i = (size_t)(off / ws->chunk);
-        cache_slot = (int)i;
-        if (ws->cache_key[i] == off + 1 && ws->cache_len[i] == n) {
+    if (ws->cache && n >= MH_CACHE_MIN_READ && n <= ws->chunk) {
+        int hi = ws_cache_find(ws, off, n);
+        if (hi < 0) {
+            cache_slot = (int)ws_cache_home(ws, off);
+            ws->cache_misses++;
+        } else {
+            cache_slot = hi;
             ws->cache_hits++;
             ws->bytes_read += n;
             ws->reads++;
             ws->bytes_ram += n;
             ws->ram_blocks++;
-            return ws->cache + i * (ws->chunk + MH_WS_ALIGN);
+            return ws->cache + (size_t)hi * (ws->chunk + MH_WS_ALIGN);
         }
-        ws->cache_misses++;
     }
     /* the read lands in the slot itself, so a cached block is never copied */
     unsigned char *dst = cache_slot >= 0

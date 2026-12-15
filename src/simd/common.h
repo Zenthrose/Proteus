@@ -174,6 +174,105 @@ static inline void mh_dec_q6_k(float *dst, const void *src, int n)
     }
 }
 
+/* Q2_K: 16 groups of 16, 2-bit codes 0..3 with a 4-bit scale and min each. */
+static inline void mh_q3_k_scales8(const uint8_t scales[12], int8_t out[16])
+{
+    uint32_t aux[4] = { 0, 0, 0, 0 };
+    memcpy(aux, scales, 12);
+    const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+    const uint32_t tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    memcpy(out, aux, 16);
+}
+
+static inline void mh_dec_q2_k(float *dst, const void *src, int n)
+{
+    const mh_block_q2_k *b = (const mh_block_q2_k *)src;
+    const int nb = n / MH_QK_K;
+    for (int i = 0; i < nb; i++) {
+        const float d = mh_f16_to_f32(b[i].d);
+        const float dm = mh_f16_to_f32(b[i].dmin);
+        float *y = dst + (size_t)i * MH_QK_K;
+        int is = 0;
+        for (int nh = 0; nh < 2; nh++) {
+            const uint8_t *q = b[i].qs + nh * 32;
+            int shift = 0;
+            for (int j = 0; j < 4; j++) {
+                uint8_t sc = b[i].scales[is++];
+                float dl = d * (float)(sc & 15), ml = dm * (float)(sc >> 4);
+                for (int l = 0; l < 16; l++)
+                    *y++ = dl * (float)((q[l] >> shift) & 3) - ml;
+                sc = b[i].scales[is++];
+                dl = d * (float)(sc & 15); ml = dm * (float)(sc >> 4);
+                for (int l = 0; l < 16; l++)
+                    *y++ = dl * (float)((q[l + 16] >> shift) & 3) - ml;
+                shift += 2;
+            }
+        }
+    }
+}
+
+static inline void mh_dec_q3_k(float *dst, const void *src, int n)
+{
+    const mh_block_q3_k *b = (const mh_block_q3_k *)src;
+    const int nb = n / MH_QK_K;
+    for (int i = 0; i < nb; i++) {
+        int8_t sc8[16];
+        mh_q3_k_scales8(b[i].scales, sc8);
+        const float d = mh_f16_to_f32(b[i].d);
+        float *y = dst + (size_t)i * MH_QK_K;
+        uint8_t m = 1;
+        int is = 0;
+        for (int nh = 0; nh < 2; nh++) {
+            const uint8_t *q = b[i].qs + nh * 32;
+            int shift = 0;
+            for (int j = 0; j < 4; j++) {
+                float dl = d * (float)(sc8[is++] - 32);
+                for (int l = 0; l < 16; l++)
+                    *y++ = dl * (float)(((q[l] >> shift) & 3) - ((b[i].hmask[l] & m) ? 0 : 4));
+                dl = d * (float)(sc8[is++] - 32);
+                for (int l = 0; l < 16; l++)
+                    *y++ = dl * (float)(((q[l + 16] >> shift) & 3) - ((b[i].hmask[l + 16] & m) ? 0 : 4));
+                shift += 2;
+                m <<= 1;
+            }
+        }
+    }
+}
+
+static inline void mh_dec_q5_k(float *dst, const void *src, int n)
+{
+    const mh_block_q5_k *b = (const mh_block_q5_k *)src;
+    const int nb = n / MH_QK_K;
+    for (int i = 0; i < nb; i++) {
+        const float d = mh_f16_to_f32(b[i].d);
+        const float dm = mh_f16_to_f32(b[i].dmin);
+        const uint8_t *ql = b[i].qs;
+        const uint8_t *qh = b[i].qh;
+        float *y = dst + (size_t)i * MH_QK_K;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 4; j++) {
+            uint8_t sc, mn;
+            mh_q4_k_scale_min(is + 0, b[i].scales, &sc, &mn);
+            float d1 = d * (float)sc, m1 = dm * (float)mn;
+            mh_q4_k_scale_min(is + 1, b[i].scales, &sc, &mn);
+            float d2 = d * (float)sc, m2 = dm * (float)mn;
+            for (int l = 0; l < 32; l++)
+                *y++ = d1 * (float)((ql[l] & 15) + ((qh[l] & u1) ? 16 : 0)) - m1;
+            for (int l = 0; l < 32; l++)
+                *y++ = d2 * (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
 static inline void mh_dec_any(float *dst, const void *src, int n, int type)
 {
     switch (type) {
@@ -183,7 +282,10 @@ static inline void mh_dec_any(float *dst, const void *src, int n, int type)
     case MH_T_Q4_0: mh_dec_q4_0(dst, src, n); break;
     case MH_T_Q5_0: mh_dec_q5_0(dst, src, n); break;
     case MH_T_Q8_0: mh_dec_q8_0(dst, src, n); break;
+    case MH_T_Q2_K: mh_dec_q2_k(dst, src, n); break;
+    case MH_T_Q3_K: mh_dec_q3_k(dst, src, n); break;
     case MH_T_Q4_K: mh_dec_q4_k(dst, src, n); break;
+    case MH_T_Q5_K: mh_dec_q5_k(dst, src, n); break;
     case MH_T_Q6_K: mh_dec_q6_k(dst, src, n); break;
     default: for (int i = 0; i < n; i++) dst[i] = 0.0f; break;
     }
@@ -430,6 +532,153 @@ static inline void mh_mv_q4_k_fused(float *y, const void *W, const float *x, int
         }
         y[r] = acc;
     }
+}
+
+static inline void mh_mv_q2_k_fused(float *y, const void *W, const float *x, int n_out, int n_in)
+{
+    if (!mh_fused_ok(n_in, MH_QK_K) || (n_in / 16) > MH_FUSED_XS_MAX) {
+        mh_mv_zero(y, n_out); return;
+    }
+    const int nb = n_in / MH_QK_K;
+    const mh_block_q2_k *w = (const mh_block_q2_k *)W;
+    float xs[MH_FUSED_XS_MAX];
+    mh_fused_xs(xs, x, n_in, 16);
+    for (int r = 0; r < n_out; r++) {
+        const mh_block_q2_k *row = w + (size_t)r * (size_t)nb;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const float *xp = x + (size_t)b * MH_QK_K;
+            const float *xsb = xs + (size_t)b * 16;
+            float d = mh_f16_to_f32(row[b].d);
+            float dm = mh_f16_to_f32(row[b].dmin);
+            int is = 0;
+            for (int nh = 0; nh < 2; nh++) {
+                const uint8_t *q = row[b].qs + nh * 32;
+                int shift = 0;
+                for (int j = 0; j < 4; j++) {
+                    uint8_t sc = row[b].scales[is++];
+                    float dl = d * (float)(sc & 15), ml = dm * (float)(sc >> 4);
+                    float s = 0.0f;
+                    const float *xg = xp + nh * 128 + j * 32;
+                    for (int l = 0; l < 16; l++)
+                        s += (float)((q[l] >> shift) & 3) * xg[l];
+                    acc += dl * s - ml * xsb[nh * 8 + j * 2];
+                    sc = row[b].scales[is++];
+                    dl = d * (float)(sc & 15); ml = dm * (float)(sc >> 4);
+                    s = 0.0f;
+                    for (int l = 0; l < 16; l++)
+                        s += (float)((q[l + 16] >> shift) & 3) * xg[l + 16];
+                    acc += dl * s - ml * xsb[nh * 8 + j * 2 + 1];
+                    shift += 2;
+                }
+            }
+        }
+        y[r] = acc;
+    }
+}
+
+static inline void mh_mv_q3_k_fused(float *y, const void *W, const float *x, int n_out, int n_in)
+{
+    if (!mh_fused_ok(n_in, MH_QK_K)) { mh_mv_zero(y, n_out); return; }
+    const int nb = n_in / MH_QK_K;
+    const mh_block_q3_k *w = (const mh_block_q3_k *)W;
+    for (int r = 0; r < n_out; r++) {
+        const mh_block_q3_k *row = w + (size_t)r * (size_t)nb;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            int8_t sc8[16];
+            mh_q3_k_scales8(row[b].scales, sc8);
+            const float *xp = x + (size_t)b * MH_QK_K;
+            const float d = mh_f16_to_f32(row[b].d);
+            uint8_t m = 1;
+            int is = 0;
+            for (int nh = 0; nh < 2; nh++) {
+                const uint8_t *q = row[b].qs + nh * 32;
+                int shift = 0;
+                for (int j = 0; j < 4; j++) {
+                    float dl = d * (float)(sc8[is++] - 32);
+                    float s = 0.0f;
+                    const float *xg = xp + nh * 128 + j * 32;
+                    for (int l = 0; l < 16; l++)
+                        s += (float)(((q[l] >> shift) & 3) -
+                                     ((row[b].hmask[l] & m) ? 0 : 4)) * xg[l];
+                    acc += dl * s;
+                    dl = d * (float)(sc8[is++] - 32);
+                    s = 0.0f;
+                    for (int l = 0; l < 16; l++)
+                        s += (float)(((q[l + 16] >> shift) & 3) -
+                                     ((row[b].hmask[l + 16] & m) ? 0 : 4)) * xg[l + 16];
+                    acc += dl * s;
+                    shift += 2;
+                    m <<= 1;
+                }
+            }
+        }
+        y[r] = acc;
+    }
+}
+
+static inline void mh_mv_q5_k_fused(float *y, const void *W, const float *x, int n_out, int n_in)
+{
+    if (!mh_fused_ok(n_in, MH_QK_K) || (n_in / 32) > MH_FUSED_XS_MAX) {
+        mh_mv_zero(y, n_out); return;
+    }
+    const int nb = n_in / MH_QK_K;
+    const mh_block_q5_k *w = (const mh_block_q5_k *)W;
+    float xs[MH_FUSED_XS_MAX];
+    mh_fused_xs(xs, x, n_in, 32);
+    for (int r = 0; r < n_out; r++) {
+        const mh_block_q5_k *row = w + (size_t)r * (size_t)nb;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; b++) {
+            const float *xp = x + (size_t)b * MH_QK_K;
+            const float *xsb = xs + (size_t)b * 8;
+            const float d = mh_f16_to_f32(row[b].d);
+            const float dm = mh_f16_to_f32(row[b].dmin);
+            const uint8_t *ql = row[b].qs;
+            const uint8_t *qh = row[b].qh;
+            int is = 0;
+            uint8_t u1 = 1, u2 = 2;
+            for (int j = 0; j < 4; j++) {
+                uint8_t sc, mn;
+                mh_q4_k_scale_min(is + 0, row[b].scales, &sc, &mn);
+                float s = 0.0f;
+                const float *xg = xp + j * 64;
+                for (int l = 0; l < 32; l++)
+                    s += (float)((ql[l] & 15) + ((qh[l] & u1) ? 16 : 0)) * xg[l];
+                acc += d * (float)sc * s - dm * (float)mn * xsb[j * 2 + 0];
+                mh_q4_k_scale_min(is + 1, row[b].scales, &sc, &mn);
+                s = 0.0f;
+                for (int l = 0; l < 32; l++)
+                    s += (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) * xg[l + 32];
+                acc += d * (float)sc * s - dm * (float)mn * xsb[j * 2 + 1];
+                ql += 32;
+                is += 2;
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        }
+        y[r] = acc;
+    }
+}
+
+static inline void mh_mv_q2_k_2(float *y0, float *y1, const void *W,
+                                const float *x0, const float *x1, int n_out, int n_in)
+{
+    mh_mv_q2_k_fused(y0, W, x0, n_out, n_in);
+    mh_mv_q2_k_fused(y1, W, x1, n_out, n_in);
+}
+static inline void mh_mv_q3_k_2(float *y0, float *y1, const void *W,
+                                const float *x0, const float *x1, int n_out, int n_in)
+{
+    mh_mv_q3_k_fused(y0, W, x0, n_out, n_in);
+    mh_mv_q3_k_fused(y1, W, x1, n_out, n_in);
+}
+static inline void mh_mv_q5_k_2(float *y0, float *y1, const void *W,
+                                const float *x0, const float *x1, int n_out, int n_in)
+{
+    mh_mv_q5_k_fused(y0, W, x0, n_out, n_in);
+    mh_mv_q5_k_fused(y1, W, x1, n_out, n_in);
 }
 
 static inline void mh_mv_q6_k_fused(float *y, const void *W, const float *x, int n_out, int n_in)

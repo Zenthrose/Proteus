@@ -56,6 +56,9 @@ static void *matvec_fn(const mh_backend *be, const mh_tensor *t)
     case MH_T_Q8_0: return (void *)be->matvec_q8_0;
     case MH_T_Q4_K: return (void *)be->matvec_q4_k;
     case MH_T_Q6_K: return (void *)be->matvec_q6_k;
+    case MH_T_Q2_K: return (void *)be->matvec_q2_k;
+    case MH_T_Q3_K: return (void *)be->matvec_q3_k;
+    case MH_T_Q5_K: return (void *)be->matvec_q5_k;
     default: return NULL;
     }
 }
@@ -390,6 +393,9 @@ static int matvec_multi(mh_ws *ws, const mh_backend *be, const mh_tensor *t,
     case MH_T_Q8_0: mv2 = be->matvec_q8_0_2; break;
     case MH_T_Q4_K: mv2 = be->matvec_q4_k_2; break;
     case MH_T_Q6_K: mv2 = be->matvec_q6_k_2; break;
+    case MH_T_Q2_K: mv2 = be->matvec_q2_k_2; break;
+    case MH_T_Q3_K: mv2 = be->matvec_q3_k_2; break;
+    case MH_T_Q5_K: mv2 = be->matvec_q5_k_2; break;
     default: break;
     }
     /* one token: the int8 kernel would quantize the same x in every worker, so
@@ -433,6 +439,13 @@ static int matvec_multi(mh_ws *ws, const mh_backend *be, const mh_tensor *t,
             be->i8_batch_prep_free(tprep);
             return 0;
         }
+    }
+    /* A routed expert slice is seen layer after layer and token after token.
+     * Mark it; after two uses the store pins a copy in the hot budget. */
+    if (strstr(t->name, "_exps") && row0 >= 0 && n_rows > 0) {
+        const size_t erb = mh_type_row_bytes(t->type, (int)t->ne[0]);
+        if (erb) ws_hot_touch(ws, t->offset + (uint64_t)row0 * erb,
+                             (size_t)n_rows * erb);
     }
     int rc = matvec_run(ws, t, mv, mv2, mv4, &sel, prep, mvpre, tprep,
                         row0, n_rows, x, n_tok, y);

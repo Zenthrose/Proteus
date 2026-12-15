@@ -14,7 +14,8 @@ TARGET    := proteus
 CORE_SRC  := src/core/core.c src/core/cpu.c src/core/mem.c src/core/memplan.c
 MATH_SRC  := src/math/dispatch.c src/math/ref.c src/math/ref_forward.c
 MODEL_SRC := src/model/gguf.c src/model/gguf_write.c \
-             src/model/tokenizer.c src/model/sampler.c \
+             src/model/tokenizer.c src/model/sampler.c src/model/grammar.c \
+             src/model/chat_template.c src/model/reason.c \
              src/model/ws_open.c src/model/ws_read.c src/model/ws_block.c \
              src/model/ws_pool.c src/model/ws_matvec.c src/model/ws_vectors.c
 INFER_SRC := src/infer/fwd_setup.c src/infer/fwd_batch.c \
@@ -29,7 +30,8 @@ VISION_SRC := src/vision/mmproj.c src/vision/vision.c src/vision/vgemma4.c \
 APP_SRC   := src/app/main.c src/app/selftest.c \
              src/app/session.c src/app/agent.c src/app/jparse.c src/app/toolcheck.c              src/app/agentcheck.c \
              src/app/pathsafe.c src/app/sandbox.c src/app/gui.c src/app/visioncheck.c \
-             src/app/guisettings.c src/app/guicheck.c src/app/memory.c
+             src/app/guisettings.c src/app/guicheck.c src/app/memory.c \
+             src/app/quantize.c src/app/server.c
 
 PLAIN_SRC := $(CORE_SRC) $(MATH_SRC) $(MODEL_SRC) $(INFER_SRC) $(IMAGE_SRC) \
              $(VISION_SRC) $(APP_SRC)
@@ -120,6 +122,10 @@ repeatcheck: $(TARGET)
 golden: $(TARGET)
 	sh tools/golden.sh
 
+# Kimi reasoning end to end: CLI and streaming chat API (slow: about a minute)
+reasoncheck: $(TARGET)
+	sh tools/reasoncheck.sh
+
 # the 14B top-100 logit gate for the one-level int8 prompt tile (slow: six
 # prompt pairs, and it needs the 14B file)
 tilegate: $(TARGET)
@@ -128,4 +134,4 @@ tilegate: $(TARGET)
 clean:
 	rm -rf $(B) $(TARGET)
 
-.PHONY: all check bench repeatcheck golden tilegate gui clean
+.PHONY: all check bench repeatcheck golden reasoncheck tilegate gui clean

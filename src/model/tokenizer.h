@@ -20,6 +20,9 @@ size_t        tok_piece_text(const char *piece, char *out, size_t cap);
 size_t        tok_text(const mh_tokenizer *t, int id, char *out, size_t cap);
 
 int tok_encode(const mh_tokenizer *t, const char *text, int *ids, int max_ids);
+/* Name of the pre-tokenizer family picked from tokenizer.ggml.pre, or "none".
+ * Exposed so --inspect and the checks can show which split rules are active. */
+const char *tok_pre_name(const mh_tokenizer *t);
 
 /* Where a control token starts in the text, and how many ids cover the text
  * before it. The encode cuts the text at every control token, so ids[0..n_ids)

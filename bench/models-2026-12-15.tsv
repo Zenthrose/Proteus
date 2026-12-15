@@ -1,0 +1,11 @@
+# per-model baseline, 2026-12-15 15:51
+model	file	prefill_s	prefill_tok_s	decode_tok_s	tok_s	how_held	read_path	cache_state	backend	rss_mib
+# run 15:51: cores 0-11, threads 8, isa auto, cache auto, decode 32 tokens, 1 run(s)
+1.3B	Models/deepseek-coder-1.3b-instruct.Q4_K_M.gguf	1.06	39.6	26.45	26.45	resident	buffered	n/a	avx2	2026.9000
+gemma-4-E2B	Models/gemma-4-E2B_q4_0-it.gguf	1.05	39.0	12.75	12.75	resident	buffered	n/a	avx2	3539.7000
+qwen3vl-8B	Models/Qwen3VL-8B-Instruct-Q4_K_M.gguf	5.09	8.1	2.59	2.59	streamed	direct	cold	avx2	4977.0000
+kimi-vl-a3b	Models/Kimi-VL-A3B-Thinking-2506.i1-Q4_K_M.gguf	4.46	9.0	3.00	3.00	streamed	direct	cold	avx2	3103.6000
+qwen2.5-14B	Models/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf	7.90	5.2	0.41	0.41	streamed	direct	cold	avx2	6365.4000
+devstral-24B	Models/mistralai_Devstral-Small-2505-Q4_K_M.gguf	19.29	2.2	0.23	0.23	streamed	direct	cold	avx2	6730.8000
+lfm3-omni-2b-q8	Models/LFM3-Omni-2B-Q8_0.gguf	0.94	41.5	15.46	15.46	resident	buffered	n/a	avx2	2010.6000
+lfm3-omni-2b-f16	Models/LFM3-Omni-2B-F16.gguf	1.83	21.3	5.44	5.44	resident	buffered	n/a	avx2	3555.6000

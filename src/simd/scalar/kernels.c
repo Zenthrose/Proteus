@@ -375,7 +375,10 @@ const mh_backend mh_be_scalar = {
     .matvec_q4_0 = mh_mv_q4_0_fused,
     .matvec_q5_0 = mh_mv_q5_0_fused,
     .matvec_q8_0 = mh_mv_q8_0_fused,
+    .matvec_q2_k = mh_mv_q2_k_fused,
+    .matvec_q3_k = mh_mv_q3_k_fused,
     .matvec_q4_k = mh_mv_q4_k_fused,
+    .matvec_q5_k = mh_mv_q5_k_fused,
     /* In plain C the integer loop is 10% slower than the float one (1.3B, 8
      * tokens: 3.07 s against 2.83 s), because a scalar multiply-add costs the
      * same as the float form it replaces. The fields stay so the code shape is
@@ -388,5 +391,8 @@ const mh_backend mh_be_scalar = {
     .matvec_q4_k_i8_pre = s_mv_q4_k_i8_pre,
     .matvec_q4_k_i8_batch = s_mv_q4_k_i8_batch,
     .matvec_q6_k = mh_mv_q6_k_fused,
+    .matvec_q2_k_2 = mh_mv_q2_k_2,
+    .matvec_q3_k_2 = mh_mv_q3_k_2,
+    .matvec_q5_k_2 = mh_mv_q5_k_2,
     .dequant = mh_dec_any,
 };

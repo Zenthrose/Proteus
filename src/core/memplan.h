@@ -26,6 +26,13 @@ size_t mh_mem_plan_take_resident(size_t file_bytes);
 /* A second file (the vision projector) is added to the resident share. It may
  * stay in ram only when it leaves half of what is left for the k/v cache. */
 size_t mh_mem_plan_take_resident_more(size_t file_bytes);
+/* How much selective resident memory the plan can still give (up to half the
+ * total, inside the memory free now, and leaving a tenth for the k/v cache). */
+size_t mh_mem_plan_resident_partial_avail(void);
+/* Take up to `want` bytes of selective resident memory; returns what it took. */
+size_t mh_mem_plan_take_resident_partial(size_t want);
+/* Give back selective resident bytes when the allocation failed. */
+void   mh_mem_plan_return_resident(size_t bytes);
 
 /* How much the block cache may have. `asked` is MH_MEM_PLAN_AUTO for "as much
  * as the plan can spare" (a quarter of the total), 0 for no cache, or a byte

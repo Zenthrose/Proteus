@@ -37,10 +37,22 @@ int fwd_init(mh_ctx *c, const mh_model *m, mh_ws *ws, const mh_backend *be, int 
     c->q_size = m->q_dim > 0 ? m->q_dim : c->n_head * c->hd;
     c->rope_theta = m->g.rope_theta;
     c->rope_scale = m->g.rope_scale > 0.0f ? m->g.rope_scale : 1.0f;
+    c->rope_type = m->rope_type;
+    c->rope_factor = m->rope_type == 1 ? c->rope_scale
+                      : (m->rope_factor > 0.0f ? m->rope_factor : 1.0f);
+    c->rope_orig_ctx = m->rope_orig_ctx > 0.0f ? m->rope_orig_ctx : 4096.0f;
+    c->rope_beta_fast = m->rope_beta_fast > 0.0f ? m->rope_beta_fast : 32.0f;
+    c->rope_beta_slow = m->rope_beta_slow > 0.0f ? m->rope_beta_slow : 1.0f;
+    c->rope_mscale = m->rope_mscale;
+    c->rope_attn_factor = m->rope_attn_factor > 0.0f ? m->rope_attn_factor : 1.0f;
+    c->rope_low_freq = m->rope_low_freq > 0.0f ? m->rope_low_freq : 1.0f;
+    c->rope_high_freq = m->rope_high_freq > 0.0f ? m->rope_high_freq : 4.0f;
+    c->attn_scale = m->query_scale;
+    c->attn_softcap = m->attn_softcap;
     /* A llama file stores q and k in llama.cpp's adjacent-pair layout (rope
      * type NORMAL). qwen, gemma and lfm keep the half-split pairs of NEOX, and
      * deepseek2 turns adjacent pairs on its own latent path. */
-    c->rope_adj = strcmp(m->g.arch, "llama") == 0;
+    c->rope_adj = strncmp(m->g.arch, "llama", 5) == 0;
     /* a multimodal rope states one section per stream; the sections must fill
      * the head exactly, or the plain rope stays */
     {
@@ -196,6 +208,19 @@ int fwd_init(mh_ctx *c, const mh_model *m, mh_ws *ws, const mh_backend *be, int 
         }
     }
 
+    if (m->has_sandwich) {
+        c->post_attn = mh_alloc(sizeof(float) * (size_t)c->n_layer * (size_t)c->n_embd);
+        c->post_ffw = mh_alloc(sizeof(float) * (size_t)c->n_layer * (size_t)c->n_embd);
+        if (!c->post_attn || !c->post_ffw) return -1;
+        for (int l = 0; l < c->n_layer; l++) {
+            if (m->idx_post_attn_norm[l] < 0 || m->idx_post_ffn_norm[l] < 0) return -1;
+            if (ws_read_vector(ws, be, fwd_tensor(c, m->idx_post_attn_norm[l]),
+                               c->post_attn + (size_t)l * c->n_embd) != 0) return -1;
+            if (ws_read_vector(ws, be, fwd_tensor(c, m->idx_post_ffn_norm[l]),
+                               c->post_ffw + (size_t)l * c->n_embd) != 0) return -1;
+        }
+    }
+
     if (m->is_ple) {
         /* the sandwich norms, the per layer embedding norm and the layer scales */
         const size_t pd = g->ple_dim;
@@ -231,10 +256,29 @@ int fwd_init(mh_ctx *c, const mh_model *m, mh_ws *ws, const mh_backend *be, int 
         c->bias_q = mh_alloc(sizeof(float) * (size_t)c->n_layer * (size_t)c->q_size);
         c->bias_k = mh_alloc(sizeof(float) * (size_t)c->n_layer * kw);
         c->bias_v = mh_alloc(sizeof(float) * (size_t)c->n_layer * kw);
+        if (!c->bias_q || !c->bias_k || !c->bias_v) return -1;
         for (int l = 0; l < c->n_layer; l++) {
-            if (ws_read_vector(ws, be, fwd_tensor(c, m->idx_bias_q[l]), c->bias_q + (size_t)l * c->q_size) != 0) return -1;
-            if (ws_read_vector(ws, be, fwd_tensor(c, m->idx_bias_k[l]), c->bias_k + (size_t)l * kw) != 0) return -1;
-            if (ws_read_vector(ws, be, fwd_tensor(c, m->idx_bias_v[l]), c->bias_v + (size_t)l * kw) != 0) return -1;
+            if (m->idx_bias_qkv && m->idx_bias_qkv[l] >= 0 && m->idx_bias_q[l] < 0) {
+                /* one fused bias holds q then k then v */
+                const mh_tensor *bt = fwd_tensor(c, m->idx_bias_qkv[l]);
+                const size_t total = (size_t)c->q_size + 2 * kw;
+                const size_t tn = (size_t)bt->ne[0] * (bt->ne[1] ? bt->ne[1] : 1);
+                if (tn != total) return -1;
+                float *tmp = mh_alloc(sizeof(float) * total);
+                if (!tmp) return -1;
+                if (ws_read_vector(ws, be, bt, tmp) != 0) { free(tmp); return -1; }
+                memcpy(c->bias_q + (size_t)l * c->q_size, tmp, sizeof(float) * (size_t)c->q_size);
+                memcpy(c->bias_k + (size_t)l * kw, tmp + c->q_size, sizeof(float) * kw);
+                memcpy(c->bias_v + (size_t)l * kw, tmp + c->q_size + kw, sizeof(float) * kw);
+                free(tmp);
+                continue;
+            }
+            if (m->idx_bias_q[l] >= 0 &&
+                ws_read_vector(ws, be, fwd_tensor(c, m->idx_bias_q[l]), c->bias_q + (size_t)l * c->q_size) != 0) return -1;
+            if (m->idx_bias_k[l] >= 0 &&
+                ws_read_vector(ws, be, fwd_tensor(c, m->idx_bias_k[l]), c->bias_k + (size_t)l * kw) != 0) return -1;
+            if (m->idx_bias_v[l] >= 0 &&
+                ws_read_vector(ws, be, fwd_tensor(c, m->idx_bias_v[l]), c->bias_v + (size_t)l * kw) != 0) return -1;
         }
     }
 

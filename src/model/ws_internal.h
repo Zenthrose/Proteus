@@ -41,6 +41,16 @@ int  ws_block_settle(mh_ws *ws, ws_block *b);
  * starts, because a failed one can leave a block unsettled */
 void ws_pend_clear(mh_ws *ws);
 void ws_warm_pump(mh_ws *ws);
+/* selective resident segment lookup: pointer when [off, off+n) is held */
+const void *ws_resident_ptr(const mh_ws *ws, uint64_t off, size_t n);
+/* cache home slot and keyed lookup over the whole file */
+size_t ws_cache_home(const mh_ws *ws, uint64_t off);
+int    ws_cache_find(const mh_ws *ws, uint64_t off, size_t n);
+/* select a cache slot to evict for `off`; -1 when it must bypass to staging */
+size_t ws_cache_claim(mh_ws *ws, uint64_t off, size_t n);
+void   ws_hot_release_one(mh_ws *ws, size_t need);
+/* read a range into a caller buffer in chunk-sized aligned pieces */
+int    ws_load_range(mh_ws *ws, uint64_t off, void *dst, size_t n);
 
 /* --- ws_pool.c: compute threads that split one chunk by rows --- */
 void ws_pool_run_pre(mh_ws *ws, mh_mv_pre_fn fn, const void *blk, const void *prep,

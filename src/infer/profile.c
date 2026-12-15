@@ -22,7 +22,10 @@ static int has_matvec(const mh_backend *be, int type)
     case MH_T_Q4_0: return be->matvec_q4_0 != NULL;
     case MH_T_Q5_0: return be->matvec_q5_0 != NULL;
     case MH_T_Q8_0: return be->matvec_q8_0 != NULL;
+    case MH_T_Q2_K: return be->matvec_q2_k != NULL;
+    case MH_T_Q3_K: return be->matvec_q3_k != NULL;
     case MH_T_Q4_K: return be->matvec_q4_k != NULL;
+    case MH_T_Q5_K: return be->matvec_q5_k != NULL;
     case MH_T_Q6_K: return be->matvec_q6_k != NULL;
     default:        return 0;
     }

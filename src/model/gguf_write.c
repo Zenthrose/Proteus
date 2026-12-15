@@ -1,7 +1,7 @@
-/* gguf_write.c - our own GGUF writer. Only used to build the tiny test model,
- * so the whole pipeline (parse, stream, forward) can be checked without any
- * third-party file. */
+/* gguf_write.c - our own GGUF writer and block encoders. The encoder side is
+ * shared by the tiny test model writer and the standalone quantizer. */
 #include "model/gguf.h"
+#include "model/gguf_write.h"
 
 #include <math.h>
 
@@ -181,8 +181,201 @@ static size_t enc_q4_k(unsigned char *dst, const float *x, int n)
     return (size_t)nb * sizeof(mh_block_q4_k);
 }
 
-static size_t encode_tensor(unsigned char *dst, const float *x, int n, int type)
+/* Q5_K: eight 32-value groups, 5-bit codes with a per-group 6-bit scale and
+ * min. The scale/min bytes use the same packed layout as Q4_K. */
+static size_t enc_q5_k(unsigned char *dst, const float *x, int n)
 {
+    const int nb = n / MH_QK_K;
+    mh_block_q5_k *b = (mh_block_q5_k *)dst;
+    for (int i = 0; i < nb; i++) {
+        const float *v = x + (size_t)i * MH_QK_K;
+        float step[8], minabs[8], max_scale = 0.0f, max_min = 0.0f;
+        for (int s = 0; s < 8; s++) {
+            float lo = v[s * 32], hi = v[s * 32];
+            for (int l = 1; l < 32; l++) {
+                if (v[s * 32 + l] < lo) lo = v[s * 32 + l];
+                if (v[s * 32 + l] > hi) hi = v[s * 32 + l];
+            }
+            if (lo > 0.0f) lo = 0.0f;
+            step[s] = (hi - lo) / 31.0f;
+            minabs[s] = -lo;
+            if (step[s] > max_scale) max_scale = step[s];
+            if (minabs[s] > max_min) max_min = minabs[s];
+        }
+        float d = max_scale > 0.0f ? max_scale / 63.0f : 0.0f;
+        float dm = max_min > 0.0f ? max_min / 63.0f : 0.0f;
+        b[i].d = mh_f32_to_f16(d);
+        b[i].dmin = mh_f32_to_f16(dm);
+        int ls[8], lm[8];
+        for (int s = 0; s < 8; s++) {
+            ls[s] = d > 0.0f ? (int)lroundf(step[s] / d) : 0;
+            lm[s] = dm > 0.0f ? (int)lroundf(minabs[s] / dm) : 0;
+            if (ls[s] > 63) ls[s] = 63;
+            if (ls[s] < 0) ls[s] = 0;
+            if (lm[s] > 63) lm[s] = 63;
+            if (lm[s] < 0) lm[s] = 0;
+        }
+        memset(b[i].scales, 0, 12);
+        for (int s = 0; s < 8; s++) {
+            if (s < 4) { b[i].scales[s] = (uint8_t)ls[s]; b[i].scales[s + 4] = (uint8_t)lm[s]; }
+            else {
+                b[i].scales[s + 4] = (uint8_t)((ls[s] & 0xF) | ((lm[s] & 0xF) << 4));
+                b[i].scales[s - 4] |= (uint8_t)((ls[s] >> 4) << 6);
+                b[i].scales[s] |= (uint8_t)((lm[s] >> 4) << 6);
+            }
+        }
+        int L[MH_QK_K];
+        for (int s = 0; s < 8; s++) {
+            float ds = d * (float)ls[s];
+            float off = dm * (float)lm[s];
+            for (int l = 0; l < 32; l++) {
+                int q = ds > 0.0f ? (int)lroundf((v[s * 32 + l] + off) / ds) : 0;
+                if (q < 0) q = 0;
+                if (q > 31) q = 31;
+                L[s * 32 + l] = q;
+            }
+        }
+        memset(b[i].qh, 0, sizeof b[i].qh);
+        uint8_t *qs = b[i].qs;
+        uint8_t m1 = 1, m2 = 2;
+        for (int nn = 0; nn < MH_QK_K; nn += 64) {
+            for (int l = 0; l < 32; l++) {
+                int l1 = L[nn + l];
+                if (l1 > 15) { l1 -= 16; b[i].qh[l] |= m1; }
+                int l2 = L[nn + l + 32];
+                if (l2 > 15) { l2 -= 16; b[i].qh[l] |= m2; }
+                qs[l] = (uint8_t)(l1 | (l2 << 4));
+            }
+            m1 <<= 2;
+            m2 <<= 2;
+            qs += 32;
+        }
+    }
+    return (size_t)nb * sizeof(mh_block_q5_k);
+}
+
+/* Q3_K: 16 groups of 16, signed 3-bit codes around zero and a 6-bit signed
+ * scale per group. */
+static size_t enc_q3_k(unsigned char *dst, const float *x, int n)
+{
+    const int nb = n / MH_QK_K;
+    mh_block_q3_k *b = (mh_block_q3_k *)dst;
+    for (int i = 0; i < nb; i++) {
+        const float *v = x + (size_t)i * MH_QK_K;
+        float step[16], max_scale = 0.0f;
+        for (int g = 0; g < 16; g++) {
+            float amax = 0.0f;
+            for (int l = 0; l < 16; l++) {
+                float a = fabsf(v[g * 16 + l]);
+                if (a > amax) amax = a;
+            }
+            step[g] = amax / 3.0f;
+            if (step[g] > max_scale) max_scale = step[g];
+        }
+        float d = max_scale > 0.0f ? max_scale / 31.0f : 0.0f;
+        b[i].d = mh_f32_to_f16(d);
+        int sv[16];
+        for (int g = 0; g < 16; g++) {
+            sv[g] = d > 0.0f ? (int)lroundf(step[g] / d) : 0;
+            if (sv[g] < 0) sv[g] = 0;
+            if (sv[g] > 31) sv[g] = 31;
+        }
+        memset(b[i].scales, 0, 12);
+        for (int g = 0; g < 16; g++) {
+            int l = sv[g] + 32;
+            if (g < 8) b[i].scales[g] = (uint8_t)(l & 0xF);
+            else b[i].scales[g - 8] |= (uint8_t)((l & 0xF) << 4);
+            b[i].scales[g % 4 + 8] |= (uint8_t)(((l >> 4) & 3) << (2 * (g / 4)));
+        }
+        int L[MH_QK_K];
+        for (int g = 0; g < 16; g++) {
+            float ds = d * (float)sv[g];
+            for (int l = 0; l < 16; l++) {
+                int q = ds > 0.0f ? (int)lroundf(v[g * 16 + l] / ds) : 0;
+                if (q < -4) q = -4;
+                if (q > 3) q = 3;
+                L[g * 16 + l] = q + 4;
+            }
+        }
+        memset(b[i].hmask, 0, sizeof b[i].hmask);
+        memset(b[i].qs, 0, sizeof b[i].qs);
+        for (int g = 0; g < 16; g++) {
+            const int nh = g / 8, gj = g % 8, j = gj / 2, second = gj & 1;
+            const int bitpos = nh * 4 + j;
+            for (int l = 0; l < 16; l++) {
+                int code = L[g * 16 + l];
+                int qi = nh * 32 + (second ? 16 : 0) + l;
+                b[i].qs[qi] |= (uint8_t)((code & 3) << (2 * j));
+                if (code & 4) {
+                    int hi = (second ? 16 : 0) + l;
+                    b[i].hmask[hi] |= (uint8_t)(1u << bitpos);
+                }
+            }
+        }
+    }
+    return (size_t)nb * sizeof(mh_block_q3_k);
+}
+
+/* Q2_K: 16 groups of 16, affine 2-bit codes. */
+static size_t enc_q2_k(unsigned char *dst, const float *x, int n)
+{
+    const int nb = n / MH_QK_K;
+    mh_block_q2_k *b = (mh_block_q2_k *)dst;
+    for (int i = 0; i < nb; i++) {
+        const float *v = x + (size_t)i * MH_QK_K;
+        float step[16], minabs[16], max_scale = 0.0f, max_min = 0.0f;
+        for (int g = 0; g < 16; g++) {
+            float lo = v[g * 16], hi = v[g * 16];
+            for (int l = 1; l < 16; l++) {
+                if (v[g * 16 + l] < lo) lo = v[g * 16 + l];
+                if (v[g * 16 + l] > hi) hi = v[g * 16 + l];
+            }
+            if (lo > 0.0f) lo = 0.0f;
+            step[g] = (hi - lo) / 3.0f;
+            minabs[g] = -lo;
+            if (step[g] > max_scale) max_scale = step[g];
+            if (minabs[g] > max_min) max_min = minabs[g];
+        }
+        float d = max_scale > 0.0f ? max_scale / 15.0f : 0.0f;
+        float dm = max_min > 0.0f ? max_min / 15.0f : 0.0f;
+        b[i].d = mh_f32_to_f16(d);
+        b[i].dmin = mh_f32_to_f16(dm);
+        int sc[16], mnq[16];
+        for (int g = 0; g < 16; g++) {
+            sc[g] = d > 0.0f ? (int)lroundf(step[g] / d) : 0;
+            mnq[g] = dm > 0.0f ? (int)lroundf(minabs[g] / dm) : 0;
+            if (sc[g] < 0) sc[g] = 0;
+            if (sc[g] > 15) sc[g] = 15;
+            if (mnq[g] < 0) mnq[g] = 0;
+            if (mnq[g] > 15) mnq[g] = 15;
+            b[i].scales[g] = (uint8_t)((sc[g] & 15) | ((mnq[g] & 15) << 4));
+        }
+        int L[MH_QK_K];
+        for (int g = 0; g < 16; g++) {
+            float ds = d * (float)sc[g];
+            float off = dm * (float)mnq[g];
+            for (int l = 0; l < 16; l++) {
+                int q = ds > 0.0f ? (int)lroundf((v[g * 16 + l] + off) / ds) : 0;
+                if (q < 0) q = 0;
+                if (q > 3) q = 3;
+                L[g * 16 + l] = q;
+            }
+        }
+        for (int j = 0; j < MH_QK_K; j += 128) {
+            for (int l = 0; l < 32; l++) {
+                b[i].qs[j / 4 + l] = (uint8_t)(L[j + l] | (L[j + l + 32] << 2) |
+                                               (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
+            }
+        }
+    }
+    return (size_t)nb * sizeof(mh_block_q2_k);
+}
+
+size_t mh_q_encode(unsigned char *dst, const float *x, int n, int type)
+{
+    if (!dst || !x || n <= 0) return 0;
+    const mh_type_info *ti = mh_type(type);
+    if (!ti || (n % ti->block_elems) != 0) return 0;
     switch (type) {
     case MH_T_F32: return enc_f32(dst, x, n);
     case MH_T_F16: return enc_f16(dst, x, n);
@@ -190,8 +383,16 @@ static size_t encode_tensor(unsigned char *dst, const float *x, int n, int type)
     case MH_T_Q8_0: return enc_q8_0(dst, x, n);
     case MH_T_Q4_0: return enc_q4_0(dst, x, n);
     case MH_T_Q4_K: return enc_q4_k(dst, x, n);
+    case MH_T_Q5_K: return enc_q5_k(dst, x, n);
+    case MH_T_Q3_K: return enc_q3_k(dst, x, n);
+    case MH_T_Q2_K: return enc_q2_k(dst, x, n);
     default: return 0;
     }
+}
+
+static size_t encode_tensor(unsigned char *dst, const float *x, int n, int type)
+{
+    return mh_q_encode(dst, x, n, type);
 }
 
 /* one tensor of the tiny model: ne1 or ne2 zero means fewer dimensions */

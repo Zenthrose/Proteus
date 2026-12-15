@@ -124,6 +124,41 @@ size_t mh_mem_plan_take_resident_more(size_t file_bytes)
     return file_bytes;
 }
 
+/* Selective resident memory is capped like the whole-file rule: at most half
+ * of the plan. It must also leave room after the block cache so the k/v cache
+ * still has at least a tenth of the total to grow into. */
+size_t mh_mem_plan_resident_partial_avail(void)
+{
+    size_t total = mh_mem_plan_total();
+    if (!total) return 0;
+    size_t cap_res = total / 100 * RESIDENT_SHARE;
+    size_t left_res = cap_res > g_resident ? cap_res - g_resident : 0;
+    size_t used = g_resident + g_block;
+    size_t left_total = total > used ? total - used : 0;
+    size_t keep = total / 100 * 10;
+    size_t left_kv = left_total > keep ? left_total - keep : 0;
+    size_t allow = left_res < left_kv ? left_res : left_kv;
+    size_t room = mh_mem_plan_room();
+    if (room < allow) allow = room;
+    return page_round(allow);
+}
+
+size_t mh_mem_plan_take_resident_partial(size_t want)
+{
+    size_t avail = mh_mem_plan_resident_partial_avail();
+    size_t take = want < avail ? want : avail;
+    take = page_round(take);
+    if (!take) return 0;
+    g_resident += take;
+    return take;
+}
+
+void mh_mem_plan_return_resident(size_t bytes)
+{
+    bytes = page_round(bytes);
+    g_resident = bytes >= g_resident ? 0 : g_resident - bytes;
+}
+
 size_t mh_mem_plan_take_block(size_t file_bytes, size_t asked)
 {
     size_t total = mh_mem_plan_total();

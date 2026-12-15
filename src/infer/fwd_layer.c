@@ -6,6 +6,25 @@
 #include "fwd_internal.h"
 #include "model/ws_internal.h"
 
+#include <math.h>
+
+/* gelu, the tanh form, for gemma-style dense blocks */
+static inline float gelu_tanh_dense(float xf)
+{
+    const double x = (double)xf;
+    const double k = 0.7978845608028654;
+    return (float)(0.5 * x * (1.0 + tanh(k * (x + 0.044715 * x * x * x))));
+}
+
+/* the window of one layer, 0 for full attention. A file with a sliding window
+ * and no per-layer pattern lets every layer use it. */
+static int layer_window(const mh_gguf *g, int l)
+{
+    if (!g->swa_window) return 0;
+    if (g->swa && g->n_swa > 0) return (l < g->n_swa && g->swa[l]) ? (int)g->swa_window : 0;
+    return (int)g->swa_window;
+}
+
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
@@ -126,6 +145,8 @@ typedef struct {
     mh_ctx *c;
     int l, pos, n;
     int nh, nkv, group, hd;
+    int window;
+    float scale, softcap;
     float *const *q;
     float *const *ao;
 } attn_job;
@@ -176,7 +197,7 @@ void mh_attn_parts(double *score, double *soft, double *val)
 
 __attribute__((target("avx2,fma")))
 static void attn_value_row(float *ao, const float *w, const float *vf, const uint16_t *v16,
-                           int kw, int nk, int hd)
+                           int kw, int nk, int hd, int t0)
 {
     float row[1024];
     for (int d = 0; d < hd; d += MH_VAL_CHUNK) {
@@ -186,8 +207,8 @@ static void attn_value_row(float *ao, const float *w, const float *vf, const uin
             __m256 a4 = a0, a5 = a0, a6 = a0, a7 = a0;
             for (int t = 0; t < nk; t++) {
                 const float *vt;
-                if (v16) { kv_unpack(v16 + (size_t)t * kw, row, hd); vt = row + d; }
-                else vt = vf + (size_t)t * kw + d;
+                if (v16) { kv_unpack(v16 + (size_t)(t0 + t) * kw, row, hd); vt = row + d; }
+                else vt = vf + (size_t)(t0 + t) * kw + d;
                 const __m256 s = _mm256_set1_ps(w[t]);
                 a0 = _mm256_add_ps(a0, _mm256_mul_ps(s, _mm256_loadu_ps(vt)));
                 a1 = _mm256_add_ps(a1, _mm256_mul_ps(s, _mm256_loadu_ps(vt + 8)));
@@ -211,8 +232,8 @@ static void attn_value_row(float *ao, const float *w, const float *vf, const uin
             for (int r = 0; r < m; r++) acc[r] = 0.0f;
             for (int t = 0; t < nk; t++) {
                 const float *vt;
-                if (v16) { kv_unpack(v16 + (size_t)t * kw, row, hd); vt = row + d; }
-                else vt = vf + (size_t)t * kw + d;
+                if (v16) { kv_unpack(v16 + (size_t)(t0 + t) * kw, row, hd); vt = row + d; }
+                else vt = vf + (size_t)(t0 + t) * kw + d;
                 const float s = w[t];
                 for (int r = 0; r < m; r++) acc[r] += vt[r] * s;
             }
@@ -229,7 +250,9 @@ static void attn_block(void *va, int bi)
     const mh_backend *be = c->be;
     const int hd = j->hd, group = j->group, l = j->l, nkv = j->nkv;
     const int kw = nkv * hd;
-    const float scale = 1.0f / __builtin_sqrtf((float)hd);
+    const float scale = j->scale > 0.0f ? j->scale : 1.0f / __builtin_sqrtf((float)hd);
+    const float softcap = j->softcap;
+    const int window = j->window;
     const int i0 = bi * ATT_B;
     int i1 = i0 + ATT_B;
     if (i1 > j->n) i1 = j->n;
@@ -257,21 +280,28 @@ static void attn_block(void *va, int bi)
             else kt = kp + (size_t)t * kw;
             for (int b = 0; b < nt; b++) {
                 const int i = i0 + b;
+                const int p = j->pos + i;
                 /* a later token of the block still sees this position, so
                  * skip the one that does not: it is a continue, not a break */
-                if (t > j->pos + i) continue;
-                for (int jj = 0; jj < group; jj++)
-                    sc[(size_t)jj * nt * tmax + (size_t)b * tmax + (size_t)t] =
-                        be->dot_f32(j->q[i] + (size_t)(g * group + jj) * hd, kt, hd) * scale;
+                if (t > p) continue;
+                const int t0 = window > 0 && p + 1 > window ? p + 1 - window : 0;
+                if (t < t0) continue;
+                for (int jj = 0; jj < group; jj++) {
+                    float v = be->dot_f32(j->q[i] + (size_t)(g * group + jj) * hd, kt, hd) * scale;
+                    if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+                    sc[(size_t)jj * nt * tmax + (size_t)b * tmax + (size_t)(t - t0)] = v;
+                }
             }
         }
         if (mh_op_on) t_score += mh_now() - ts_s;
         const double ts_m = mh_op_on ? mh_now() : 0.0;
         for (int b = 0; b < nt; b++) {
             const int i = i0 + b;
+            const int p = j->pos + i;
+            const int t0 = window > 0 && p + 1 > window ? p + 1 - window : 0;
             for (int jj = 0; jj < group; jj++) {
                 float *a = sc + (size_t)jj * nt * tmax + (size_t)b * tmax;
-                be->softmax(a, j->pos + i + 1);
+                be->softmax(a, p + 1 - t0);
                 memset(j->ao[i] + (size_t)(g * group + jj) * hd, 0, sizeof(float) * (size_t)hd);
             }
         }
@@ -281,12 +311,14 @@ static void attn_block(void *va, int bi)
         /* one output row in registers, walked over the keys and written once */
         for (int b = 0; b < nt; b++) {
             const int i = i0 + b;
-            const int nk = j->pos + i + 1;
+            const int p = j->pos + i;
+            const int t0 = window > 0 && p + 1 > window ? p + 1 - window : 0;
+            const int nk = p + 1 - t0;
             for (int jj = 0; jj < group; jj++) {
                 float *ao = j->ao[i] + (size_t)(g * group + jj) * hd;
                 const float *w = sc + (size_t)jj * nt * tmax + (size_t)b * tmax;
-                if (v16) attn_value_row(ao, w, NULL, v16, kw, nk, hd);
-                else attn_value_row(ao, w, vp, NULL, kw, nk, hd);
+                if (v16) attn_value_row(ao, w, NULL, v16, kw, nk, hd, t0);
+                else attn_value_row(ao, w, vp, NULL, kw, nk, hd, t0);
             }
         }
 #else
@@ -296,10 +328,13 @@ static void attn_block(void *va, int bi)
             else vt = vp + (size_t)t * kw;
             for (int b = 0; b < nt; b++) {
                 const int i = i0 + b;
-                if (t > j->pos + i) continue;
+                const int p = j->pos + i;
+                if (t > p) continue;
+                const int t0 = window > 0 && p + 1 > window ? p + 1 - window : 0;
+                if (t < t0) continue;
                 for (int jj = 0; jj < group; jj++)
                     be->vec_scale_add(j->ao[i] + (size_t)(g * group + jj) * hd, vt,
-                                      sc[(size_t)jj * nt * tmax + (size_t)b * tmax + (size_t)t], hd);
+                                      sc[(size_t)jj * nt * tmax + (size_t)b * tmax + (size_t)(t - t0)], hd);
             }
         }
 #endif
@@ -327,18 +362,35 @@ static int attn_llama(mh_ctx *c, int l, int pos, fwd_slice *s)
     const int hd = lhd <= c->hd ? lhd : c->hd;
     float *const *xb = s->xb, *const *hn = s->hn, *const *q = s->q, *const *kb = s->kb;
     float *const *vb = s->vb, *const *ao = s->ao;
-    const float scale = 1.0f / __builtin_sqrtf((float)hd);
+    const float scale = c->attn_scale > 0.0f ? c->attn_scale
+                                             : 1.0f / __builtin_sqrtf((float)hd);
+    const float softcap = c->attn_softcap;
+    const int window = layer_window(&m->g, l);
     const int kw = nkv * hd;
 
     const float *nw = c->norm_attn + (size_t)l * n_embd;
     for (int i = 0; i < n; i++) be->rmsnorm(hn[i], xb[i], nw, n_embd, c->eps);
 
-    fwd_warm(c, m->idx_attn_k[l]);
-    if (fwd_mv_op(c, m->idx_attn_q[l], hn, q, n, MH_OP_QKV) != 0) return -1;
-    fwd_warm(c, m->idx_attn_v[l]);
-    if (fwd_mv_op(c, m->idx_attn_k[l], hn, kb, n, MH_OP_QKV) != 0) return -1;
-    fwd_warm(c, m->idx_attn_out[l]);
-    if (fwd_mv_op(c, m->idx_attn_v[l], hn, vb, n, MH_OP_QKV) != 0) return -1;
+    if (m->idx_attn_qkv && m->idx_attn_qkv[l] >= 0) {
+        const int qi = m->idx_attn_qkv[l];
+        const mh_tensor *qt = fwd_tensor(c, qi);
+        fwd_warm_rows(c, qi, c->q_size);
+        if (ws_matvec_rows_batch(c->ws, be, qt, 0, c->q_size,
+                                 (const float *const *)hn, n, q) != 0) return -1;
+        fwd_warm_rows(c, qi, c->q_size + kw);
+        if (ws_matvec_rows_batch(c->ws, be, qt, c->q_size, kw,
+                                 (const float *const *)hn, n, kb) != 0) return -1;
+        fwd_warm(c, m->idx_attn_out[l]);
+        if (ws_matvec_rows_batch(c->ws, be, qt, c->q_size + kw, kw,
+                                 (const float *const *)hn, n, vb) != 0) return -1;
+    } else {
+        fwd_warm(c, m->idx_attn_k[l]);
+        if (fwd_mv_op(c, m->idx_attn_q[l], hn, q, n, MH_OP_QKV) != 0) return -1;
+        fwd_warm(c, m->idx_attn_v[l]);
+        if (fwd_mv_op(c, m->idx_attn_k[l], hn, kb, n, MH_OP_QKV) != 0) return -1;
+        fwd_warm(c, m->idx_attn_out[l]);
+        if (fwd_mv_op(c, m->idx_attn_v[l], hn, vb, n, MH_OP_QKV) != 0) return -1;
+    }
 
     /* qwen2 style bias: the projection carries it before the qk norm and the
      * rope, which is the order llama.cpp uses and the double reference keeps
@@ -368,6 +420,19 @@ static int attn_llama(mh_ctx *c, int l, int pos, fwd_slice *s)
         }
     }
 
+    const double theta_l = m->theta_layer ? (double)m->theta_layer[l]
+                                           : (double)c->rope_theta;
+    mh_rope_cfg rc;
+    memset(&rc, 0, sizeof rc);
+    rc.type = c->rope_type;
+    rc.factor = c->rope_factor;
+    rc.orig_ctx = c->rope_orig_ctx;
+    rc.beta_fast = c->rope_beta_fast;
+    rc.beta_slow = c->rope_beta_slow;
+    rc.mscale = c->rope_mscale;
+    rc.attn_factor = c->rope_attn_factor;
+    rc.low_freq = c->rope_low_freq;
+    rc.high_freq = c->rope_high_freq;
     for (int i = 0; i < n; i++) {
         int p = pos + i;
         /* a multimodal model turns each pair with the stream of its section; the
@@ -376,10 +441,13 @@ static int attn_llama(mh_ctx *c, int l, int pos, fwd_slice *s)
         if (c->mrope[0] && c->pos3)
             mh_rope_multi(q[i], kb[i], nh, nkv, hd, c->pos3 + 3 * i, c->mrope,
                           c->mrope_interleaved, (double)c->rope_scale, (double)c->rope_theta);
+        else if (rc.type > 0)
+            mh_rope_scaled(q[i], kb[i], nh, nkv, hd, (double)p, theta_l,
+                           &rc, c->rope_adj);
         else if (c->rope_adj)
-            mh_rope_pairs(q[i], kb[i], nh, nkv, hd, (double)p / (double)c->rope_scale, c->rope_theta);
+            mh_rope_pairs(q[i], kb[i], nh, nkv, hd, (double)p / (double)c->rope_scale, theta_l);
         else
-            be->rope(q[i], kb[i], nh, nkv, hd, (double)p / (double)c->rope_scale, c->rope_theta);
+            be->rope(q[i], kb[i], nh, nkv, hd, (double)p / (double)c->rope_scale, theta_l);
         if (c->k16) {
             kv_pack(kb[i], c->k16 + c->kv_off[l] + (size_t)p * (size_t)kw, kw);
             kv_pack(vb[i], c->v16 + c->kv_off[l] + (size_t)p * (size_t)kw, kw);
@@ -402,7 +470,7 @@ static int attn_llama(mh_ctx *c, int l, int pos, fwd_slice *s)
     const size_t stride = (size_t)c->n_ctx;
     const double at0 = mh_op_on ? mh_now() : 0.0;
     if (n > 1 && hd <= 1024 && c->ws && c->ws->n_threads > 1) {
-        attn_job j = { c, l, pos, n, nh, nkv, group, hd, q, ao };
+        attn_job j = { c, l, pos, n, nh, nkv, group, hd, window, scale, softcap, q, ao };
         const char *ser = getenv("MH_ATTN_SERIAL");
         if (ser && *ser) {
             for (int bi = 0; bi < (n + ATT_B - 1) / ATT_B; bi++) attn_block(&j, bi);
@@ -411,6 +479,7 @@ static int attn_llama(mh_ctx *c, int l, int pos, fwd_slice *s)
     } else {
         for (int i = 0; i < n; i++) {
             const int p = pos + i;
+            const int t0 = window > 0 && p + 1 > window ? p + 1 - window : 0;
             for (int g = 0; g < nkv; g++) {
                 float *const a0 = c->att_h + (size_t)(g * group) * stride;
                 const float *krow = NULL, *vrow = NULL;
@@ -422,24 +491,26 @@ static int attn_llama(mh_ctx *c, int l, int pos, fwd_slice *s)
                     krow = c->k_cache + c->kv_off[l] + (size_t)g * hd;
                     vrow = c->v_cache + c->kv_off[l] + (size_t)g * hd;
                 }
-                for (int t = 0; t <= p; t++) {
+                for (int t = t0; t <= p; t++) {
                     const float *kt = krow ? krow + (size_t)t * (size_t)kw : NULL;
                     if (k16) { kv_unpack(k16 + (size_t)t * (size_t)kw, c->kvrow, hd); kt = c->kvrow; }
-                    for (int j = 0; j < group; j++)
-                        a0[(size_t)j * stride + (size_t)t] =
-                            be->dot_f32(q[i] + (size_t)(g * group + j) * hd, kt, hd) * scale;
+                    for (int j = 0; j < group; j++) {
+                        float v = be->dot_f32(q[i] + (size_t)(g * group + j) * hd, kt, hd) * scale;
+                        if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+                        a0[(size_t)j * stride + (size_t)(t - t0)] = v;
+                    }
                 }
                 for (int j = 0; j < group; j++) {
                     float *a = a0 + (size_t)j * stride;
-                    be->softmax(a, p + 1);
+                    be->softmax(a, p + 1 - t0);
                     memset(ao[i] + (size_t)(g * group + j) * hd, 0, sizeof(float) * (size_t)hd);
                 }
-                for (int t = 0; t <= p; t++) {
+                for (int t = t0; t <= p; t++) {
                     const float *vt = vrow ? vrow + (size_t)t * (size_t)kw : NULL;
                     if (v16) { kv_unpack(v16 + (size_t)t * (size_t)kw, c->kvrow, hd); vt = c->kvrow; }
                     for (int j = 0; j < group; j++)
                         be->vec_scale_add(ao[i] + (size_t)(g * group + j) * hd, vt,
-                                          a0[(size_t)j * stride + (size_t)t], hd);
+                                          a0[(size_t)j * stride + (size_t)(t - t0)], hd);
                 }
             }
         }
@@ -449,8 +520,11 @@ static int attn_llama(mh_ctx *c, int l, int pos, fwd_slice *s)
 
     fwd_warm(c, m->idx_ffn_gate[l]);
     if (fwd_mv_op(c, m->idx_attn_out[l], ao, hn, n, MH_OP_ATTN_OUT) != 0) return -1;
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n; i++) {
+        if (m->has_sandwich && c->post_attn)
+            be->rmsnorm(hn[i], hn[i], c->post_attn + (size_t)l * n_embd, n_embd, c->eps);
         for (int j = 0; j < n_embd; j++) xb[i][j] += hn[i][j];
+    }
     return 0;
 }
 
@@ -468,11 +542,20 @@ int fwd_ffn_dense(mh_ctx *c, int l, fwd_slice *s)
     if (fwd_mv_op(c, m->idx_ffn_gate[l], hn, gate, n, MH_OP_FFN_GATE_UP) != 0) return -1;
     fwd_warm(c, m->idx_ffn_down[l]);
     if (fwd_mv_op(c, m->idx_ffn_up[l], hn, up, n, MH_OP_FFN_GATE_UP) != 0) return -1;
-    for (int i = 0; i < n; i++) be->silu_mul(act[i], gate[i], up[i], c->n_ff);
+    if (m->act_gelu) {
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < c->n_ff; j++)
+                act[i][j] = gelu_tanh_dense(gate[i][j]) * up[i][j];
+    } else {
+        for (int i = 0; i < n; i++) be->silu_mul(act[i], gate[i], up[i], c->n_ff);
+    }
     fwd_warm(c, l + 1 < c->n_layer ? m->idx_attn_q[l + 1] : m->idx_output);
     if (fwd_mv_op(c, m->idx_ffn_down[l], act, hn, n, MH_OP_FFN_DOWN) != 0) return -1;
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n; i++) {
+        if (m->has_sandwich && c->post_ffw)
+            be->rmsnorm(hn[i], hn[i], c->post_ffw + (size_t)l * n_embd, n_embd, c->eps);
         for (int j = 0; j < n_embd; j++) xb[i][j] += hn[i][j];
+    }
     return 0;
 }
 
